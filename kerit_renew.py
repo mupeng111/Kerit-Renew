@@ -2,15 +2,14 @@ import os
 import time
 import json
 import socket
-import signal
 import imaplib
 import email
 import re
+import datetime
 import subprocess
 import urllib.request
 import urllib.parse
 import requests
-from urllib.parse import unquote, urlparse, parse_qs
 from seleniumbase import SB
 
 # ============================================================
@@ -22,7 +21,7 @@ def mask_email(email_str: str) -> str:
     parts = email_str.split("@")
     local = parts[0]
     domain = parts[1]
-    
+
     if len(local) > 2:
         return local[0] + "*" * (len(local) - 2) + local[-1] + "@" + domain
     else:
@@ -33,13 +32,14 @@ def mask_email(email_str: str) -> str:
 # 配置（从环境变量读取）
 # ============================================================
 
-_account = os.environ["KERIT_ACCOUNT"].split(",")
+_account = os.environ["KERIT_ACCOUNT"].split(",", 1)
 KERIT_EMAIL    = _account[0].strip()
-GMAIL_PASSWORD = _account[1].strip()
+GMAIL_PASSWORD = _account[1].replace(" ", "").strip()
 
-# 代理配置
-HY2_PROXY_URL = os.getenv('HY2_PROXY_URL', "")
-SOCKS_PORT = int(os.getenv('SOCKS_PORT', '51080'))
+# GOST 本地代理配置（由 GitHub Actions 工作流启动）
+GOST_PROXY = os.getenv("GOST_PROXY", "").strip()
+GOST_HOST  = "127.0.0.1"
+GOST_PORT  = int(os.getenv("GOST_PORT", "8080"))
 
 # 邮箱掩码
 MASKED_EMAIL = mask_email(KERIT_EMAIL)
@@ -47,9 +47,9 @@ MASKED_EMAIL = mask_email(KERIT_EMAIL)
 LOGIN_URL      = "https://billing.kerit.cloud/"
 FREE_PANEL_URL = "https://billing.kerit.cloud/free_panel"
 
-_tg_raw = os.environ.get("TG_BOT", "")
+_tg_raw = os.environ.get("TG_BOT", "").strip()
 if _tg_raw and "," in _tg_raw:
-    _tg = _tg_raw.split(",")
+    _tg = _tg_raw.split(",", 1)
     TG_CHAT_ID = _tg[0].strip()
     TG_TOKEN   = _tg[1].strip()
 else:
@@ -58,75 +58,33 @@ else:
 
 
 # ============================================================
-# Hy2 代理管理
+# GOST 本地代理检测与 IP 查询
 # ============================================================
 
-class Hy2Proxy:
-    """Hysteria2 代理管理器"""
-    def __init__(self, url: str):
-        self.url = url
-        self.proc = None
+def get_gost_proxy(max_retries=5):
+    """
+    检查工作流启动的 GOST 本地 HTTP 代理端口是否就绪。
+    返回 (requests_proxy, sb_proxy)：
+      - requests_proxy: "http://127.0.0.1:8080"
+      - sb_proxy: "127.0.0.1:8080"
+    """
+    if not GOST_PROXY:
+        print("⚠️ 未配置 GOST_PROXY，使用直连模式")
+        return None, None
 
-    def start(self) -> bool:
-        print("📡 启动 Hysteria2…")
+    for attempt in range(1, max_retries + 1):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(2)
+            if s.connect_ex((GOST_HOST, GOST_PORT)) == 0:
+                req_proxy = f"http://{GOST_HOST}:{GOST_PORT}"
+                sb_proxy = f"{GOST_HOST}:{GOST_PORT}"
+                print(f"✅ 检测到 GOST 本地代理已就绪：{req_proxy}")
+                return req_proxy, sb_proxy
+        print(f"⏳ 等待 GOST 代理端口 {GOST_HOST}:{GOST_PORT} 就绪 ({attempt}/{max_retries})...")
+        time.sleep(2)
 
-        u = self.url.replace("hysteria2://", "").replace("hy2://", "")
-        parsed = urlparse("scheme://" + u)
-        params = parse_qs(parsed.query)
-
-        # 处理 insecure 参数（支持 insecure 和 allowInsecure）
-        insecure_val = params.get("insecure", params.get("allowInsecure", ["0"]))[0]
-        insecure = insecure_val == "1"
-
-        cfg = {
-            "server": f"{parsed.hostname}:{parsed.port}",
-            "auth": unquote(parsed.username),
-            "tls": {
-                "sni": params.get("sni", [parsed.hostname])[0],
-                "insecure": insecure,
-                "alpn": params.get("alpn", ["h3"]),
-            },
-            "socks5": {"listen": f"127.0.0.1:{SOCKS_PORT}"}
-        }
-
-        cfg_path = "/tmp/hy2.json"
-        with open(cfg_path, "w") as f:
-            json.dump(cfg, f)
-
-        try:
-            self.proc = subprocess.Popen(
-                ["hysteria", "client", "-c", cfg_path],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True
-            )
-        except FileNotFoundError:
-            print("❌ hysteria 命令未找到，请先安装 Hysteria2")
-            return False
-
-        for _ in range(12):
-            time.sleep(1)
-            with socket.socket() as s:
-                if s.connect_ex(("127.0.0.1", SOCKS_PORT)) == 0:
-                    print("✅ Hy2 SOCKS5 已就绪")
-                    return True
-        return False
-
-    def stop(self):
-        if self.proc:
-            os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
-            print("🛑 Hy2 已停止")
-
-    @property
-    def proxy(self):
-        return f"socks5://127.0.0.1:{SOCKS_PORT}"
-
-
-def get_proxy_manager():
-    """根据环境变量判断是否需要使用代理"""
-    if HY2_PROXY_URL:
-        return Hy2Proxy(HY2_PROXY_URL)
-    return None
+    print("⚠️ GOST 本地代理未响应，将回退为直连模式")
+    return None, None
 
 
 def mask_ip(ip: str) -> str:
@@ -137,9 +95,7 @@ def mask_ip(ip: str) -> str:
 def check_ip(proxy: str = None) -> str:
     """检查落地 IP，明确指出是否使用了代理"""
     try:
-        proxies = None
-        if proxy:
-            proxies = {"http": proxy, "https": proxy}
+        proxies = {"http": proxy, "https": proxy} if proxy else None
         r = requests.get(
             "http://ip-api.com/json/?fields=status,query,countryCode",
             proxies=proxies,
@@ -149,39 +105,10 @@ def check_ip(proxy: str = None) -> str:
             ip_str = f"{mask_ip(r['query'])} ({r['countryCode']})"
             mode = "✅ 代理" if proxy else "⚠️ 直连"
             return f"{ip_str} [{mode}]"
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠️ 查询 IP 归属地失败：{e}")
     mode = "✅ 代理" if proxy else "⚠️ 直连"
     return f"未知 IP [{mode}]"
-
-
-def start_proxy_with_retry(max_retries=3):
-    """启动代理，失败时重试"""
-    if not HY2_PROXY_URL:
-        print("⚠️ 未配置代理 URL，使用直连模式")
-        return None, None
-    
-    proxy_manager = get_proxy_manager()
-    proxy_url = None
-    
-    if not proxy_manager:
-        print("⚠️ 代理管理器初始化失败，使用直连模式")
-        return None, None
-    
-    for attempt in range(1, max_retries + 1):
-        print(f"🔄 尝试启动代理 ({attempt}/{max_retries})...")
-        if proxy_manager.start():
-            proxy_url = proxy_manager.proxy
-            print(f"✅ 代理已启动：{proxy_url}")
-            return proxy_manager, proxy_url
-        else:
-            if attempt < max_retries:
-                print(f"⏳ 等待 5 秒后重试...")
-                time.sleep(5)
-            else:
-                print("⚠️ 代理启动失败，继续使用直连模式")
-    
-    return None, None
 
 
 # ============================================================
@@ -189,16 +116,15 @@ def start_proxy_with_retry(max_retries=3):
 # ============================================================
 
 def now_str():
-    import datetime
     return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
 
 def send_tg(result, server_id=None, remaining=None, ip_info=None, email=None):
     lines = [
-        f"🎮 Kerit 服务器续期通知",
+        "🎮 Kerit 服务器续期通知",
         f"🕐 运行时间: {now_str()}",
     ]
     if email:
-        # 如果 TG_CHAT_ID 为空，则使用 id=0000，否则使用实际的 chat_id
         tg_user_id = TG_CHAT_ID if TG_CHAT_ID else "0000"
         tg_user_link = f'<a href="tg://user?id={tg_user_id}">{email}</a>'
         lines.append(f"📮 邮箱: {tg_user_link}")
@@ -211,9 +137,11 @@ def send_tg(result, server_id=None, remaining=None, ip_info=None, email=None):
     if ip_info:
         lines.append(f"🌐 IP信息: {ip_info}")
     msg = "\n".join(lines)
+
     if not TG_TOKEN or not TG_CHAT_ID:
         print("⚠️ TG未配置，跳过推送")
         return
+
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     data = urllib.parse.urlencode({
         "chat_id": TG_CHAT_ID,
@@ -222,8 +150,8 @@ def send_tg(result, server_id=None, remaining=None, ip_info=None, email=None):
     }).encode()
     try:
         req = urllib.request.Request(url, data=data, method="POST")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            print(f"📨 TG推送成功")
+        with urllib.request.urlopen(req, timeout=15):
+            print("📨 TG推送成功")
     except Exception as e:
         print(f"⚠️ TG推送失败：{e}")
 
@@ -242,9 +170,9 @@ def fetch_otp_from_gmail(wait_seconds=60) -> str:
     except imaplib.IMAP4.error as e:
         print(f"❌ Gmail 认证失败: {e}")
         print("💡 请检查:")
-        print("   1. KERIT_ACCOUNT 环境变量是否正确")
+        print("   1. KERIT_ACCOUNT 环境变量是否正确（邮箱,16位应用专用密码）")
         print("   2. Gmail 是否启用了 IMAP 访问")
-        print("   3. 是否需要使用应用专用密码而不是账户密码")
+        print("   3. 是否使用了应用专用密码而非 Google 账户登录密码")
         raise TimeoutError(f"Gmail 认证失败: {e}")
 
     spam_folder = None
@@ -257,7 +185,7 @@ def fetch_otp_from_gmail(wait_seconds=60) -> str:
                 match = re.search(r'(\S+)\s*$', decoded)
             if match:
                 spam_folder = match.group(1).strip('"')
-                print(f"🗑️ 检查Gmail垃圾邮箱")
+                print("🗑️ 检查Gmail垃圾邮箱")
                 break
 
     folders_to_check = ["INBOX"]
@@ -357,6 +285,7 @@ EXPAND_POPUP_JS = """
 })();
 """
 
+
 def xdotool_click(x, y):
     x, y = int(x), int(y)
     try:
@@ -366,13 +295,15 @@ def xdotool_click(x, y):
         )
         wids = [w for w in result.stdout.strip().split('\n') if w]
         if wids:
-            subprocess.run(["xdotool", "windowactivate", wids[-1]],
-                           timeout=2, stderr=subprocess.DEVNULL)
+            subprocess.run(
+                ["xdotool", "windowactivate", wids[-1]],
+                timeout=2, stderr=subprocess.DEVNULL
+            )
             time.sleep(0.2)
         subprocess.run(["xdotool", "mousemove", str(x), str(y)], timeout=2, check=True)
         time.sleep(0.15)
         subprocess.run(["xdotool", "click", "1"], timeout=2, check=True)
-        print(f"📐 坐标点击成功")
+        print("📐 坐标点击成功")
         return True
     except Exception as e:
         print(f"⚠️ xdotool点击失败：{e}")
@@ -606,7 +537,6 @@ def do_renew(sb, ip_info=None, email=None):
 
         print(f"🔁 第{attempt + 1}/{need}次续期...")
 
-        # 点击 Renew Server 按钮
         renew_clicked = False
         for _ in range(10):
             try:
@@ -666,14 +596,13 @@ def do_renew(sb, ip_info=None, email=None):
             }})()
         """)
         try:
-            import json as _json
-            res_obj = _json.loads(result)
+            res_obj = json.loads(result)
             if res_obj.get('success') or res_obj == {}:
                 print("✅ 续期成功")
             else:
                 print(f"❌ 续期失败: {result}")
         except Exception:
-            print(f"✅ 续期成功")
+            print("✅ 续期成功")
 
         try:
             sb.execute_script("document.querySelector('[data-bs-dismiss=\"modal\"]')?.click();")
@@ -708,165 +637,160 @@ def do_renew(sb, ip_info=None, email=None):
 def run_script():
     print("🔧 启动浏览器...")
 
-    # 初始化代理
-    proxy_manager, proxy_url = start_proxy_with_retry(max_retries=3)
-    ip_info = ""
-    
+    # 检测工作流启动的 GOST 本地代理
+    req_proxy, sb_proxy = get_gost_proxy(max_retries=5)
+
     # 检查 IP 信息
-    print(f"🔍 正在检查 IP 信息（使用代理: {bool(proxy_url)})...")
-    ip_info = check_ip(proxy_url)
+    print(f"🔍 正在检查 IP 信息（使用代理: {bool(req_proxy)}）...")
+    ip_info = check_ip(req_proxy)
     print(f"🌐 IP 信息：{ip_info}")
 
-    try:
-        with SB(uc=True, test=True, proxy=proxy_url) as sb:
-            print("🚀 浏览器就绪！")
+    with SB(uc=True, test=True, proxy=sb_proxy) as sb:
+        print("🚀 浏览器就绪！")
 
-            # ── IP 验证 ──────────────────────────────────────────
-            print("🌐 验证出口IP...")
-            try:
-                sb.open("https://api.ipify.org/?format=json")
-                ip_text = sb.get_text('body')
-                ip_text = re.sub(r'(\d+\.\d+\.\d+\.)\d+', r'\1xx', ip_text)
-                print(f"✅ 出口IP确认：{ip_text}")
-            except Exception:
-                print("⚠️ IP验证超时，跳过")
+        # ── IP 验证 ──────────────────────────────────────────
+        print("🌐 验证出口IP...")
+        try:
+            sb.open("https://api.ipify.org/?format=json")
+            ip_text = sb.get_text('body')
+            ip_text = re.sub(r'(\d+\.\d+\.\d+\.)\d+', r'\1xx', ip_text)
+            print(f"✅ 出口IP确认：{ip_text}")
+        except Exception:
+            print("⚠️ IP验证超时，跳过")
 
-            # ── 登录 ─────────────────────────────────────────────
-            print("🔑 打开登录页面...")
-            sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
-            time.sleep(3)
+        # ── 登录 ─────────────────────────────────────────────
+        print("🔑 打开登录页面...")
+        sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
+        time.sleep(3)
 
-            print("🛡️ 检查Cloudflare...")
-            for _ in range(20):
-                time.sleep(0.5)
-                if turnstile_exists(sb):
-                    print("�️ 检测到Turnstile...")
-                    if not solve_turnstile(sb):
-                        sb.save_screenshot("kerit_cf_fail.png")
-                        send_tg("❌ 登录页Turnstile验证失败", ip_info=ip_info, email=MASKED_EMAIL)
-                        return
-                    time.sleep(2)
-                    break
-            else:
-                print("✅ 无Turnstile，继续")
-
-            print("📭 等待邮箱框...")
-            try:
-                sb.wait_for_element_visible('#email-input', timeout=20)
-            except Exception:
-                print("❌ 邮箱框加载失败")
-                sb.save_screenshot("kerit_no_email_input.png")
-                send_tg("❌ 邮箱框加载失败", ip_info=ip_info, email=MASKED_EMAIL)
-                return
-
-            sb.type('#email-input', KERIT_EMAIL)
-            print(f"✅ 邮箱：{MASKED_EMAIL}")
-
-            print("🖱️ 点击继续...")
-            clicked = False
-            for sel in [
-                '//button[contains(., "Continue with Email")]',
-                '//span[contains(., "Continue with Email")]',
-                'button[type="submit"]',
-            ]:
-                try:
-                    if sb.is_element_visible(sel):
-                        sb.click(sel)
-                        clicked = True
-                        break
-                except Exception:
-                    continue
-
-            if not clicked:
-                print("❌ 继续按钮缺失")
-                sb.save_screenshot("kerit_no_continue_btn.png")
-                send_tg("❌ 继续按钮缺失", ip_info=ip_info, email=MASKED_EMAIL)
-                return
-
-            print("📨 等待OTP框...")
-            try:
-                sb.wait_for_element_visible('.otp-input', timeout=30)
-            except Exception:
-                print("❌ OTP框加载失败")
-                sb.save_screenshot("kerit_no_otp.png")
-                send_tg("❌ OTP框加载失败", ip_info=ip_info, email=MASKED_EMAIL)
-                return
-
-            try:
-                code = fetch_otp_from_gmail(wait_seconds=60)
-            except TimeoutError as e:
-                print(e)
-                sb.save_screenshot("kerit_otp_timeout.png")
-                send_tg("❌ Gmail OTP获取超时", ip_info=ip_info, email=MASKED_EMAIL)
-                return
-
-            otp_inputs = sb.find_elements('.otp-input')
-            if len(otp_inputs) < 4:
-                print(f"❌ OTP框不足: {len(otp_inputs)}")
-                send_tg(f"❌ OTP框数量不足（{len(otp_inputs)}）", ip_info=ip_info, email=MASKED_EMAIL)
-                return
-
-            print(f"⌨️ 填入OTP: {code}")
-            for i, char in enumerate(code):
-                js = f"""
-                    (function() {{
-                        var inputs = document.querySelectorAll('.otp-input');
-                        var inp = inputs[{i}];
-                        if (!inp) return;
-                        var nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-                            window.HTMLInputElement.prototype, 'value').set;
-                        nativeInputValueSetter.call(inp, '{char}');
-                        inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                        inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                    }})();
-                """
-                sb.execute_script(js)
-                time.sleep(0.1)
-
-            print("✅ OTP已填入")
+        print("🛡️ 检查Cloudflare...")
+        for _ in range(20):
             time.sleep(0.5)
+            if turnstile_exists(sb):
+                print("🛡️ 检测到Turnstile...")
+                if not solve_turnstile(sb):
+                    sb.save_screenshot("kerit_cf_fail.png")
+                    send_tg("❌ 登录页Turnstile验证失败", ip_info=ip_info, email=MASKED_EMAIL)
+                    return
+                time.sleep(2)
+                break
+        else:
+            print("✅ 无Turnstile，继续")
 
-            print("🚀 点击验证...")
-            verify_clicked = False
-            for sel in [
-                '//button[contains(., "Verify Code")]',
-                '//span[contains(., "Verify Code")]',
-                'button[type="submit"]',
-            ]:
-                try:
-                    if sb.is_element_visible(sel):
-                        sb.click(sel)
-                        verify_clicked = True
-                        break
-                except Exception:
-                    continue
+        print("📭 等待邮箱框...")
+        try:
+            sb.wait_for_element_visible('#email-input', timeout=20)
+        except Exception:
+            print("❌ 邮箱框加载失败")
+            sb.save_screenshot("kerit_no_email_input.png")
+            send_tg("❌ 邮箱框加载失败", ip_info=ip_info, email=MASKED_EMAIL)
+            return
 
-            if not verify_clicked:
-                print("❌ 验证按钮缺失")
-                sb.save_screenshot("kerit_no_verify_btn.png")
-                send_tg("❌ 验证按钮缺失", ip_info=ip_info, email=MASKED_EMAIL)
-                return
+        sb.type('#email-input', KERIT_EMAIL)
+        print(f"✅ 邮箱：{MASKED_EMAIL}")
 
-            print("⏳ 等待登录跳转...")
-            for _ in range(80):
-                try:
-                    url = sb.get_current_url()
-                    if "/session" in url:
-                        print("✅ 登录成功！")
-                        break
-                except Exception:
-                    pass
-                time.sleep(0.5)
-            else:
-                print("❌ 登录等待超时")
-                sb.save_screenshot("kerit_login_timeout.png")
-                send_tg("❌ 登录等待超时", ip_info=ip_info, email=MASKED_EMAIL)
-                return
+        print("🖱️ 点击继续...")
+        clicked = False
+        for sel in [
+            '//button[contains(., "Continue with Email")]',
+            '//span[contains(., "Continue with Email")]',
+            'button[type="submit"]',
+        ]:
+            try:
+                if sb.is_element_visible(sel):
+                    sb.click(sel)
+                    clicked = True
+                    break
+            except Exception:
+                continue
 
-            do_renew(sb, ip_info, MASKED_EMAIL)
-    finally:
-        if proxy_manager:
-            proxy_manager.stop()
+        if not clicked:
+            print("❌ 继续按钮缺失")
+            sb.save_screenshot("kerit_no_continue_btn.png")
+            send_tg("❌ 继续按钮缺失", ip_info=ip_info, email=MASKED_EMAIL)
+            return
+
+        print("📨 等待OTP框...")
+        try:
+            sb.wait_for_element_visible('.otp-input', timeout=30)
+        except Exception:
+            print("❌ OTP框加载失败")
+            sb.save_screenshot("kerit_no_otp.png")
+            send_tg("❌ OTP框加载失败", ip_info=ip_info, email=MASKED_EMAIL)
+            return
+
+        try:
+            code = fetch_otp_from_gmail(wait_seconds=60)
+        except TimeoutError as e:
+            print(e)
+            sb.save_screenshot("kerit_otp_timeout.png")
+            send_tg("❌ Gmail OTP获取超时", ip_info=ip_info, email=MASKED_EMAIL)
+            return
+
+        otp_inputs = sb.find_elements('.otp-input')
+        if len(otp_inputs) < 4:
+            print(f"❌ OTP框不足: {len(otp_inputs)}")
+            send_tg(f"❌ OTP框数量不足（{len(otp_inputs)}）", ip_info=ip_info, email=MASKED_EMAIL)
+            return
+
+        print(f"⌨️ 填入OTP: {code}")
+        for i, char in enumerate(code):
+            js = f"""
+                (function() {{
+                    var inputs = document.querySelectorAll('.otp-input');
+                    var inp = inputs[{i}];
+                    if (!inp) return;
+                    var nativeInputValueSetter = Object.getOwnPropertyDescriptor(
+                        window.HTMLInputElement.prototype, 'value').set;
+                    nativeInputValueSetter.call(inp, '{char}');
+                    inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                }})();
+            """
+            sb.execute_script(js)
+            time.sleep(0.1)
+
+        print("✅ OTP已填入")
+        time.sleep(0.5)
+
+        print("🚀 点击验证...")
+        verify_clicked = False
+        for sel in [
+            '//button[contains(., "Verify Code")]',
+            '//span[contains(., "Verify Code")]',
+            'button[type="submit"]',
+        ]:
+            try:
+                if sb.is_element_visible(sel):
+                    sb.click(sel)
+                    verify_clicked = True
+                    break
+            except Exception:
+                continue
+
+        if not verify_clicked:
+            print("❌ 验证按钮缺失")
+            sb.save_screenshot("kerit_no_verify_btn.png")
+            send_tg("❌ 验证按钮缺失", ip_info=ip_info, email=MASKED_EMAIL)
+            return
+
+        print("⏳ 等待登录跳转...")
+        for _ in range(80):
+            try:
+                url = sb.get_current_url()
+                if "/session" in url:
+                    print("✅ 登录成功！")
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        else:
+            print("❌ 登录等待超时")
+            sb.save_screenshot("kerit_login_timeout.png")
+            send_tg("❌ 登录等待超时", ip_info=ip_info, email=MASKED_EMAIL)
+            return
+
+        do_renew(sb, ip_info, MASKED_EMAIL)
 
 
 if __name__ == "__main__":
