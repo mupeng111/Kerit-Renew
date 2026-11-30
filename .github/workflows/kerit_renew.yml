@@ -236,6 +236,37 @@ jobs:
                   }
               }
               cfg = wrap_config(ob)
+           elif raw.startswith("anytls://"):
+              u = urlparse(raw)
+              qs = parse_qs(u.query)
+              pwd = unquote(u.username or "")
+              if u.password:
+                  pwd = f"{pwd}:{unquote(u.password)}"
+              insecure_val = (
+                  qs.get("insecure")
+                  or qs.get("allowInsecure")
+                  or qs.get("allow_insecure")
+                  or qs.get("skip-cert-verify")
+                  or ["0"]
+              )[0].lower()
+              tls = {
+                  "enabled": True,
+                  "server_name": qs.get("sni", [u.hostname])[0] or u.hostname,
+                  "insecure": insecure_val in ("1", "true")
+              }
+              fp = (qs.get("fp") or qs.get("client_fingerprint") or [""])[0]
+              if fp:
+                  tls["utls"] = {"enabled": True, "fingerprint": fp}
+              if qs.get("alpn"):
+                  tls["alpn"] = [x.strip() for x in qs["alpn"][0].split(",") if x.strip()]
+              ob = {
+                  "type": "anytls",
+                  "server": u.hostname,
+                  "server_port": u.port or 443,
+                  "password": pwd,
+                  "tls": tls
+              }
+              cfg = wrap_config(ob)
           else:
               raise ValueError("不支持的 PROXY_NODE 格式，请填入主流协议分享链接或 sing-box JSON")
 
