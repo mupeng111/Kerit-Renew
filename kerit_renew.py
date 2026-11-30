@@ -625,6 +625,75 @@ def do_renew(sb, ip_info=None, email=None):
 # 主流程
 # ============================================================
 
+def inspect_and_wait_captcha(sb, timeout=15) -> bool:
+    """诊断 #hcap-login 内部验证类型，并等待无感/交互式人机验证生成 Token"""
+    info = sb.execute_script("""
+        return (function() {
+            var box = document.getElementById('hcap-login');
+            var cfInp = document.querySelector('input[name="cf-turnstile-response"]');
+            var hcInp = document.querySelector('textarea[name="h-captcha-response"], input[name="h-captcha-response"]');
+            var rcInp = document.querySelector('textarea[name="g-recaptcha-response"], input[name="g-recaptcha-response"]');
+            var iframes = Array.from(document.querySelectorAll('iframe')).map(function(f) {
+                var r = f.getBoundingClientRect();
+                return {src: (f.src || '').slice(0, 90), w: Math.round(r.width), h: Math.round(r.height)};
+            });
+            return {
+                hcap_html: box ? box.innerHTML.slice(0, 250) : null,
+                turnstile_api: typeof window.turnstile !== 'undefined',
+                hcaptcha_api: typeof window.hcaptcha !== 'undefined',
+                grecaptcha_api: typeof window.grecaptcha !== 'undefined',
+                cf_len: cfInp && cfInp.value ? cfInp.value.length : 0,
+                hc_len: hcInp && hcInp.value ? hcInp.value.length : 0,
+                rc_len: rcInp && rcInp.value ? rcInp.value.length : 0,
+                iframes: iframes
+            };
+        })();
+    """)
+    print(f"🔎 验证组件诊断: {json.dumps(info, ensure_ascii=False)}")
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        token_len = sb.execute_script("""
+            return (function() {
+                var sels = [
+                    'input[name="cf-turnstile-response"]',
+                    'textarea[name="h-captcha-response"]',
+                    'input[name="h-captcha-response"]',
+                    'textarea[name="g-recaptcha-response"]'
+                ];
+                for (var i = 0; i < sels.length; i++) {
+                    var el = document.querySelector(sels[i]);
+                    if (el && el.value && el.value.length > 20) return el.value.length;
+                }
+                try {
+                    if (window.turnstile && typeof window.turnstile.getResponse === 'function') {
+                        var t = window.turnstile.getResponse();
+                        if (t && t.length > 20) return t.length;
+                    }
+                } catch (e) {}
+                try {
+                    if (window.hcaptcha && typeof window.hcaptcha.getResponse === 'function') {
+                        var h = window.hcaptcha.getResponse();
+                        if (h && h.length > 20) return h.length;
+                    }
+                } catch (e) {}
+                return 0;
+            })();
+        """) or 0
+
+        if token_len > 20:
+            print(f"✅ 已获取人机验证 Token（长度: {token_len}）")
+            return True
+
+        if turnstile_exists(sb):
+            print("🛡️ 检测到可见验证框，尝试点击通过...")
+            return solve_turnstile(sb)
+
+        time.sleep(1)
+
+    print("⚠️ 等待人机验证 Token 超时，将继续尝试提交")
+    return False
+
 def run_script():
     print("🔧 启动浏览器...")
     req_proxy, sb_proxy = get_local_proxy(max_retries=5)
@@ -646,11 +715,11 @@ def run_script():
         except Exception:
             print("⚠️ IP验证超时，跳过")
 
-        # ── 打开登录页并定位准确表单元素 ─────────────────────
+       # ── 打开登录页（断开驱动 6 秒让无感验证静默通过） ────
         print("🔑 打开登录页面...")
-        sb.open(LOGIN_URL)
-        time.sleep(4)
+        sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
         ensure_connected(sb)
+        time.sleep(2)
 
         email_sel = '#login-email'
         pwd_sel   = '#login-form input[type="password"]'
@@ -671,16 +740,9 @@ def run_script():
 
         safe_type(sb, pwd_sel, KERIT_PASSWORD)
         print("✅ 已填入密码")
-        time.sleep(1)
 
-        # 若 #hcap-login 内渲染了可见验证码，则先通过
-        if turnstile_exists(sb):
-            print("🛡️ 登录表单内检测到可见验证码，尝试通过...")
-            if not solve_turnstile(sb):
-                sb.save_screenshot("kerit_cf_fail.png")
-                send_tg("❌ 登录页验证码验证失败", ip_info=ip_info, email=MASKED_EMAIL)
-                return
-            time.sleep(1)
+        # 等待无感人机验证生成 Token（最多 15 秒）
+        inspect_and_wait_captcha(sb, timeout=15)
 
         # ── 点击 Sign in ─────────────────────────────────────
         print("🚀 点击 Sign in (#login-btn)...")
@@ -692,6 +754,21 @@ def run_script():
         print("⏳ 等待登录响应...")
         time.sleep(5)
         sb.save_screenshot("after_signin.png")
+
+        # 若首次触发人机验证失败，等待重新渲染后重试一次
+        first_err = sb.execute_script(
+            "var e = document.getElementById('login-error'); return e ? e.innerText.trim() : '';"
+        ) or ""
+        if "verification" in first_err.lower():
+            print(f"⚠️ 首次人机验证未通过（{first_err}），等待后重试一次...")
+            time.sleep(3)
+            inspect_and_wait_captcha(sb, timeout=12)
+            try:
+                sb.click(btn_sel)
+            except Exception:
+                sb.execute_script("document.querySelector('#login-btn')?.click();")
+            time.sleep(5)
+            sb.save_screenshot("after_signin_retry.png")
 
         # 检查登录页提示与 2FA 状态
         status = sb.execute_script("""
