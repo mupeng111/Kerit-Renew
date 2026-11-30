@@ -652,8 +652,49 @@ def do_renew(sb, ip_info=None, email=None):
 # 主流程
 # ============================================================
 
+def get_element_screen_coords(sb, selector: str):
+    """获取元素中心点的屏幕绝对坐标，用于脱离驱动后 xdotool 点击"""
+    rect = sb.execute_script("""
+        var el = document.querySelector(arguments[0]);
+        if (!el) return null;
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        var r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return null;
+        return { cx: Math.round(r.x + r.width / 2), cy: Math.round(r.y + r.height / 2) };
+    """, selector)
+    if not rect:
+        return None
+    win_x, win_y, toolbar = get_window_offset(sb)
+    return rect["cx"] + win_x, rect["cy"] + win_y + toolbar
+
+
+def human_click_detached(sb, selector: str) -> bool:
+    """先断开 WebDriver，再用 xdotool 模拟鼠标轨迹真实点击，避免 Turnstile 抓到驱动连接"""
+    coords = get_element_screen_coords(sb, selector)
+    if not coords:
+        return False
+
+    btn_x, btn_y = coords
+    try:
+        sb.disconnect()
+        print("🔌 已主动断开 WebDriver，准备模拟人工点击...")
+    except Exception as e:
+        print(f"⚠️ 断开 WebDriver 异常（忽略）: {e}")
+
+    time.sleep(0.6)
+    try:
+        subprocess.run(["xdotool", "mousemove", str(max(10, btn_x - 120)), str(max(10, btn_y - 60))], timeout=2)
+        time.sleep(0.25)
+        subprocess.run(["xdotool", "mousemove", str(max(10, btn_x - 35)), str(max(10, btn_y - 15))], timeout=2)
+        time.sleep(0.2)
+    except Exception:
+        pass
+
+    return xdotool_click(btn_x, btn_y)
+
+
 def wait_turnstile_ready(sb, max_wait=12):
-    """等待登录页隐藏 Turnstile 初始化完成或生成 Token"""
+    """等待登录页隐藏 Turnstile 初始化完成或提前生成 Token"""
     start = time.time()
     while time.time() - start < max_wait:
         state = sb.execute_script("""
@@ -671,8 +712,7 @@ def wait_turnstile_ready(sb, max_wait=12):
         if state.get("token_len", 0) > 20:
             print(f"✅ 登录页无感验证 Token 已就绪（长度: {state['token_len']}）")
             return
-        # 组件已挂载且已停留满 8 秒即可提交
-        if state.get("has_api") and state.get("has_input") and (time.time() - start >= 8):
+        if state.get("has_api") and state.get("has_input") and (time.time() - start >= 6):
             print("✅ 登录页验证组件已就绪")
             return
         time.sleep(1)
@@ -701,7 +741,7 @@ def run_script():
         except Exception:
             print("⚠️ IP验证超时，跳过")
 
-        # ── 登录流程（若按钮卡转圈自动重试 1 次） ────────────
+        # ── 登录流程（脱离驱动点击 + 静默等待验证） ──────────
         email_sel = '#login-email'
         pwd_sel   = '#login-form input[type="password"]'
         btn_sel   = '#login-btn'
@@ -729,19 +769,21 @@ def run_script():
             safe_type(sb, pwd_sel, KERIT_PASSWORD)
             print("✅ 已填入密码")
 
-            # 给后台隐藏验证留足加载与执行时间
-            wait_turnstile_ready(sb, max_wait=12)
+            wait_turnstile_ready(sb, max_wait=10)
 
-            print("🚀 点击 Sign in (#login-btn)...")
-            try:
+            print("🚀 脱离驱动并真实点击 Sign in (#login-btn)...")
+            if not human_click_detached(sb, btn_sel):
+                print("⚠️ 坐标点击不可用，回退为普通点击")
+                ensure_connected(sb)
                 sb.click(btn_sel)
-            except Exception:
-                sb.execute_script("document.querySelector('#login-btn')?.click();")
 
-            print("⏳ 等待登录响应（最长 35 秒）...")
+            # 分段静默等待：期间不连 WebDriver、不注入任何 JS，避免打断 Turnstile
             tfa_handled = False
-            for sec in range(1, 36):
-                time.sleep(1)
+            for wait_round, sleep_sec in enumerate([12, 10, 10], start=1):
+                print(f"⏳ 静默等待登录与人机验证完成（第 {wait_round}/3 段，{sleep_sec}s）...")
+                time.sleep(sleep_sec)
+                ensure_connected(sb)
+
                 status = sb.execute_script("""
                     return (function() {
                         var err = document.getElementById('login-error');
@@ -762,7 +804,7 @@ def run_script():
                     })();
                 """) or {}
 
-                if sec == 5:
+                if wait_round == 1:
                     sb.save_screenshot(f"after_signin_{login_attempt}.png")
 
                 # 1. 已跳转进入后台
@@ -789,10 +831,19 @@ def run_script():
                     sb.execute_script("document.querySelector('#login-form button[type=\"submit\"]')?.click();")
                     continue
 
-                # 3. 出现明确报错
+                # 3. 出现明确报错，结束当前尝试
                 if status.get("error"):
                     last_err = status["error"]
                     print(f"⚠️ 登录报错: {last_err}")
+                    break
+
+                # 4. 按钮仍在转圈则再次断开驱动，进入下一段静默等待
+                if status.get("btn_disabled") and wait_round < 3:
+                    try:
+                        sb.disconnect()
+                    except Exception:
+                        pass
+                else:
                     break
 
             if logged_in:
