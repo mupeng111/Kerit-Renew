@@ -236,7 +236,7 @@ jobs:
                   }
               }
               cfg = wrap_config(ob)
-           elif raw.startswith("anytls://"):
+          elif raw.startswith("anytls://"):
               u = urlparse(raw)
               qs = parse_qs(u.query)
               pwd = unquote(u.username or "")
