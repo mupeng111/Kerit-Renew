@@ -26,27 +26,36 @@ def mask_email(email_str: str) -> str:
     return local[0] + "*" * max(0, len(local) - 1) + ("" if len(local) == 1 else local[-1]) + "@" + domain
 
 
-def safe_fill(sb, el, text: str):
-    """优先真实键入，若前端受控输入框未同步值则用原生 setter 兜底"""
+def ensure_connected(sb):
+    """确保 UC 模式下 WebDriver 保持连接状态"""
     try:
-        el.click()
-        el.clear()
-        el.send_keys(text)
+        if hasattr(sb, "is_connected") and not sb.is_connected():
+            print("🔌 检测到 WebDriver 已断开，正在重新连接...")
+            sb.connect()
+    except Exception as e:
+        print(f"⚠️ 检查/重连 WebDriver 异常: {e}")
+
+
+def fill_tagged_input(sb, tag_name: str, text: str):
+    """先用 SeleniumBase 真实键入，若前端受控组件未同步值再用 JS setter 兜底"""
+    selector = f'[data-kerit-bot="{tag_name}"]'
+    try:
+        sb.click(selector)
+        sb.type(selector, text)
     except Exception:
         pass
     try:
-        cur_val = sb.execute_script("return arguments[0].value || '';", el)
-        if cur_val != text:
-            sb.execute_script("""
-                var inp = arguments[0];
-                var val = arguments[1];
-                var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-                setter.call(inp, val);
-                inp.dispatchEvent(new Event('input', { bubbles: true }));
-                inp.dispatchEvent(new Event('change', { bubbles: true }));
-            """, el, text)
-    except Exception:
-        pass
+        sb.execute_script("""
+            var inp = document.querySelector(arguments[0]);
+            var val = arguments[1];
+            if (!inp || inp.value === val) return;
+            var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+            setter.call(inp, val);
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+            inp.dispatchEvent(new Event('change', { bubbles: true }));
+        """, selector, text)
+    except Exception as e:
+        print(f"⚠️ 填充 {tag_name} 异常: {e}")
 
 
 # ============================================================
@@ -255,20 +264,14 @@ def fetch_otp_from_gmail(wait_seconds=60) -> str:
 
 
 # ============================================================
-# 毫秒级 DOM 定位器（兼容 Shadow DOM 与 iframe）
+# 纯 JS 标记定位器（不触碰底层 sb.driver）
 # ============================================================
 
-LOCATE_LOGIN_JS = """
+TAG_LOGIN_FORM_JS = """
 (function() {
-    function collect(root, out) {
-        if (!root) return;
-        var nodes = root.querySelectorAll('input, button, [role="button"]');
-        for (var i = 0; i < nodes.length; i++) out.push(nodes[i]);
-        var all = root.querySelectorAll('*');
-        for (var j = 0; j < all.length; j++) {
-            if (all[j].shadowRoot) collect(all[j].shadowRoot, out);
-        }
-    }
+    document.querySelectorAll('[data-kerit-bot]').forEach(function(el) {
+        el.removeAttribute('data-kerit-bot');
+    });
 
     function isVisible(el) {
         if (!el) return false;
@@ -285,28 +288,19 @@ LOCATE_LOGIN_JS = """
         return true;
     }
 
-    var allEls = [];
-    collect(document, allEls);
+    var inputs = Array.from(document.querySelectorAll('input')).filter(function(el) {
+        var t = (el.getAttribute('type') || 'text').toLowerCase();
+        if (['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].indexOf(t) !== -1) return false;
+        if ((el.getAttribute('name') || '').indexOf('turnstile') !== -1) return false;
+        return isVisible(el);
+    });
 
-    var visibleInputs = [];
-    var visibleButtons = [];
-    for (var i = 0; i < allEls.length; i++) {
-        var el = allEls[i];
-        var tag = el.tagName.toLowerCase();
-        if (tag === 'input') {
-            var t = (el.getAttribute('type') || 'text').toLowerCase();
-            if (['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].indexOf(t) !== -1) continue;
-            if ((el.getAttribute('name') || '').indexOf('turnstile') !== -1) continue;
-            if (isVisible(el)) visibleInputs.push(el);
-        } else {
-            if (isVisible(el)) visibleButtons.push(el);
-        }
-    }
+    var buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
 
     var emailEl = null;
     var pwdEl = null;
-    for (var k = 0; k < visibleInputs.length; k++) {
-        var inp = visibleInputs[k];
+    for (var i = 0; i < inputs.length; i++) {
+        var inp = inputs[i];
         var t = (inp.getAttribute('type') || 'text').toLowerCase();
         var meta = (
             (inp.getAttribute('name') || '') + ' ' +
@@ -323,63 +317,45 @@ LOCATE_LOGIN_JS = """
         }
     }
 
-    if (!emailEl && visibleInputs.length >= 1) {
-        emailEl = visibleInputs.find(function(x) { return x !== pwdEl; }) || null;
-    }
-    if (!pwdEl && visibleInputs.length >= 2) {
-        pwdEl = visibleInputs.find(function(x) { return x !== emailEl; }) || null;
-    }
+    if (!emailEl && inputs.length >= 1) emailEl = inputs.find(function(x) { return x !== pwdEl; }) || null;
+    if (!pwdEl && inputs.length >= 2) pwdEl = inputs.find(function(x) { return x !== emailEl; }) || null;
 
-    var signinBtn = null;
-    for (var b = 0; b < visibleButtons.length; b++) {
-        var btn = visibleButtons[b];
+    var signinBtn = buttons.find(function(btn) {
         var txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
-        if (txt === 'sign in' || txt.indexOf('sign in') !== -1 || txt === 'log in' || txt === 'login') {
-            signinBtn = btn;
-            break;
-        }
-    }
-    if (!signinBtn) {
-        signinBtn = visibleButtons.find(function(btn) {
-            return (btn.getAttribute('type') || '').toLowerCase() === 'submit';
-        }) || null;
-    }
+        return txt === 'sign in' || txt.indexOf('sign in') !== -1 || txt === 'log in' || txt === 'login';
+    }) || buttons.find(function(btn) {
+        return (btn.getAttribute('type') || '').toLowerCase() === 'submit';
+    }) || null;
 
-    return { email: emailEl, password: pwdEl, signin: signinBtn };
+    if (emailEl) emailEl.setAttribute('data-kerit-bot', 'email');
+    if (pwdEl) pwdEl.setAttribute('data-kerit-bot', 'password');
+    if (signinBtn) signinBtn.setAttribute('data-kerit-bot', 'signin');
+
+    return {
+        has_email: !!emailEl,
+        has_password: !!pwdEl,
+        has_signin: !!signinBtn
+    };
 })()
 """
 
 
-def locate_login_form(sb):
-    """在主文档和所有 iframe 中快速查找可见登录表单"""
+def tag_login_form(sb) -> dict:
     try:
-        sb.driver.switch_to.default_content()
-        res = sb.execute_script(LOCATE_LOGIN_JS) or {}
-        if res.get("email") and res.get("password"):
-            return res
-
-        iframes = sb.driver.find_elements("tag name", "iframe")
-        for idx, frame in enumerate(iframes):
-            try:
-                sb.driver.switch_to.default_content()
-                sb.driver.switch_to.frame(frame)
-                res = sb.execute_script(LOCATE_LOGIN_JS) or {}
-                if res.get("email") and res.get("password"):
-                    print(f"✅ 在第 {idx + 1} 个 iframe 中定位到登录表单")
-                    return res
-            except Exception:
-                continue
-        sb.driver.switch_to.default_content()
+        ensure_connected(sb)
+        return sb.execute_script(TAG_LOGIN_FORM_JS) or {}
     except Exception as e:
         print(f"⚠️ 定位登录表单异常：{e}")
-    return {}
+        return {}
 
 
-def locate_otp_form(sb):
-    """快速检测是否存在二次验证码输入框"""
+def tag_otp_form(sb) -> dict:
     try:
         return sb.execute_script("""
             (function() {
+                document.querySelectorAll('[data-kerit-otp]').forEach(function(el) {
+                    el.removeAttribute('data-kerit-otp');
+                });
                 var inputs = Array.from(document.querySelectorAll('input')).filter(function(el) {
                     var r = el.getBoundingClientRect();
                     if (r.width <= 0 || r.height <= 0) return false;
@@ -388,21 +364,25 @@ def locate_otp_form(sb):
                     var meta = ((el.className || '') + ' ' + (el.name || '') + ' ' + (el.autocomplete || '') + ' ' + (el.placeholder || '')).toLowerCase();
                     return meta.indexOf('otp') !== -1 || meta.indexOf('one-time-code') !== -1 || meta.indexOf('code') !== -1;
                 });
+                inputs.forEach(function(el, idx) {
+                    el.setAttribute('data-kerit-otp', 'inp-' + idx);
+                });
                 var btn = Array.from(document.querySelectorAll('button')).find(function(b) {
+                    var r = b.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
                     var t = (b.innerText || '').toLowerCase();
                     return t.indexOf('verify') !== -1 || t.indexOf('continue') !== -1 || b.type === 'submit';
                 }) || null;
-                return { inputs: inputs, button: btn };
+                if (btn) btn.setAttribute('data-kerit-otp', 'submit');
+                return { count: inputs.length, has_btn: !!btn };
             })()
-        """) or {}
+        """) or {"count": 0, "has_btn": False}
     except Exception:
-        return {}
+        return {"count": 0, "has_btn": False}
 
 
 def dump_page_debug(sb):
-    """失败时输出页面基础 DOM 诊断信息"""
     try:
-        sb.driver.switch_to.default_content()
         info = sb.execute_script("""
             (function(){
                 var inputs = Array.from(document.querySelectorAll('input')).map(function(el){
@@ -413,16 +393,11 @@ def dump_page_debug(sb):
                         w: Math.round(r.width), h: Math.round(r.height)
                     };
                 });
-                var iframes = Array.from(document.querySelectorAll('iframe')).map(function(f){
-                    return f.src || '(no-src)';
-                });
                 return {
                     url: location.href,
                     title: document.title,
                     input_count: inputs.length,
-                    inputs: inputs.slice(0, 10),
-                    iframe_count: iframes.length,
-                    iframes: iframes.slice(0, 10)
+                    inputs: inputs.slice(0, 10)
                 };
             })()
         """)
@@ -617,9 +592,8 @@ def do_renew(sb, ip_info=None, email=None):
     if not server_id:
         print("❌ serverData.id缺失（后台页面结构可能已改版）")
         try:
-            title = sb.get_title()
+            print(f"📄 页面标题: {sb.get_title()}")
             body_preview = sb.get_text("body")[:300].replace("\n", " | ")
-            print(f"📄 页面标题: {title}")
             print(f"📄 页面内容摘要: {body_preview}")
         except Exception:
             pass
@@ -670,20 +644,25 @@ def do_renew(sb, ip_info=None, email=None):
         print(f"🔁 第{attempt + 1}/{need}次续期...")
         renew_clicked = False
         for _ in range(10):
-            try:
-                btn = sb.execute_script("""
-                    return Array.from(document.querySelectorAll('a, button')).find(function(b) {
-                        var r = b.getBoundingClientRect();
-                        return r.width > 0 && r.height > 0 && (b.innerText || '').indexOf('Renew Server') !== -1;
-                    }) || null;
-                """)
-                if btn:
-                    btn.click()
-                    renew_clicked = True
-                    print("✅ 已点击「Renew Server」")
-                    break
-            except Exception:
-                pass
+            found = sb.execute_script("""
+                var btn = Array.from(document.querySelectorAll('a, button')).find(function(b) {
+                    var r = b.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && (b.innerText || '').indexOf('Renew Server') !== -1;
+                });
+                if (btn) {
+                    btn.setAttribute('data-kerit-bot', 'renew');
+                    return true;
+                }
+                return false;
+            """)
+            if found:
+                try:
+                    sb.click('[data-kerit-bot="renew"]')
+                except Exception:
+                    sb.execute_script("document.querySelector('[data-kerit-bot=\"renew\"]')?.click();")
+                renew_clicked = True
+                print("✅ 已点击「Renew Server」")
+                break
             time.sleep(1)
 
         if not renew_clicked:
@@ -791,17 +770,18 @@ def run_script():
 
         # ── 打开登录页并定位表单 ─────────────────────────────
         print("🔑 打开登录页面...")
-        sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
-        time.sleep(3)
+        sb.open(LOGIN_URL)
+        time.sleep(4)
+        ensure_connected(sb)
 
         form = {}
         for _ in range(15):
-            form = locate_login_form(sb)
-            if form.get("email") and form.get("password"):
+            form = tag_login_form(sb)
+            if form.get("has_email") and form.get("has_password"):
                 break
             time.sleep(1)
 
-        if not (form.get("email") and form.get("password")):
+        if not (form.get("has_email") and form.get("has_password")):
             print("🛡️ 未直接看到登录表单，检查是否存在前置 Turnstile...")
             if turnstile_exists(sb):
                 if not solve_turnstile(sb):
@@ -809,9 +789,9 @@ def run_script():
                     send_tg("❌ 登录页Turnstile验证失败", ip_info=ip_info, email=MASKED_EMAIL)
                     return
                 time.sleep(2)
-                form = locate_login_form(sb)
+                form = tag_login_form(sb)
 
-        if not (form.get("email") and form.get("password")):
+        if not (form.get("has_email") and form.get("has_password")):
             print("❌ 登录表单加载失败")
             dump_page_debug(sb)
             sb.save_screenshot("kerit_no_login_form.png")
@@ -819,15 +799,15 @@ def run_script():
             return
 
         # ── 填写邮箱与密码 ───────────────────────────────────
-        safe_fill(sb, form["email"], KERIT_EMAIL)
+        fill_tagged_input(sb, "email", KERIT_EMAIL)
         print(f"✅ 已填入邮箱：{MASKED_EMAIL}")
 
-        safe_fill(sb, form["password"], KERIT_PASSWORD)
+        fill_tagged_input(sb, "password", KERIT_PASSWORD)
         print("✅ 已填入密码")
         time.sleep(1)
 
         # ── 点击 Sign in ─────────────────────────────────────
-        if not form.get("signin"):
+        if not form.get("has_signin"):
             print("❌ Sign in 按钮缺失")
             dump_page_debug(sb)
             sb.save_screenshot("kerit_no_signin_btn.png")
@@ -836,13 +816,12 @@ def run_script():
 
         print("🚀 点击 Sign in...")
         try:
-            form["signin"].click()
+            sb.click('[data-kerit-bot="signin"]')
         except Exception:
-            sb.execute_script("arguments[0].click();", form["signin"])
+            sb.execute_script("document.querySelector('[data-kerit-bot=\"signin\"]')?.click();")
 
         print("⏳ 等待登录响应...")
         time.sleep(5)
-        sb.driver.switch_to.default_content()
         sb.save_screenshot("after_signin.png")
 
         # 若提交后弹出可见 Turnstile
@@ -855,9 +834,8 @@ def run_script():
             time.sleep(2)
 
         # 若提交后要求输入邮箱 OTP 验证码
-        otp_form = locate_otp_form(sb)
-        otp_inputs = otp_form.get("inputs") or []
-        if otp_inputs:
+        otp_info = tag_otp_form(sb)
+        if otp_info.get("count", 0) > 0:
             print("📨 检测到二次验证码界面...")
             if not GMAIL_PASSWORD:
                 print("❌ 需要邮箱验证码，但 KERIT_ACCOUNT 未提供第 3 段 Gmail 应用密码")
@@ -873,27 +851,30 @@ def run_script():
                 send_tg("❌ Gmail OTP获取超时", ip_info=ip_info, email=MASKED_EMAIL)
                 return
 
-            if len(otp_inputs) >= 4:
-                for i, char in enumerate(code[:len(otp_inputs)]):
-                    safe_fill(sb, otp_inputs[i], char)
+            cnt = otp_info["count"]
+            if cnt >= 4:
+                for i, char in enumerate(code[:cnt]):
+                    sb.type(f'[data-kerit-otp="inp-{i}"]', char)
                     time.sleep(0.1)
             else:
-                safe_fill(sb, otp_inputs[0], code)
+                sb.type('[data-kerit-otp="inp-0"]', code)
 
-            if otp_form.get("button"):
-                otp_form["button"].click()
+            if otp_info.get("has_btn"):
+                try:
+                    sb.click('[data-kerit-otp="submit"]')
+                except Exception:
+                    sb.execute_script("document.querySelector('[data-kerit-otp=\"submit\"]')?.click();")
             time.sleep(5)
 
         # 确认是否已离开登录表单
         logged_in = False
         for _ in range(20):
-            check = locate_login_form(sb)
-            if not check.get("password"):
+            check = tag_login_form(sb)
+            if not check.get("has_password"):
                 logged_in = True
                 break
             time.sleep(0.5)
 
-        sb.driver.switch_to.default_content()
         cur_url = sb.get_current_url()
         if not logged_in:
             print(f"❌ 登录未成功，当前 URL：{cur_url}")
