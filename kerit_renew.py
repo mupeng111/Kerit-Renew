@@ -37,7 +37,7 @@ KERIT_EMAIL    = _account[0].strip()
 GMAIL_PASSWORD = _account[1].replace(" ", "").strip()
 
 # GOST 本地代理配置（由 GitHub Actions 工作流启动）
-GOST_PROXY = os.getenv("GOST_PROXY", "").strip()
+GOST_PROXY = (os.getenv("PROXY_NODE") or os.getenv("GOST_PROXY") or "").strip()
 GOST_HOST  = "127.0.0.1"
 GOST_PORT  = int(os.getenv("GOST_PORT", "8080"))
 
