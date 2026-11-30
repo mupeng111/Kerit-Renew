@@ -26,20 +26,27 @@ def mask_email(email_str: str) -> str:
     return local[0] + "*" * max(0, len(local) - 1) + ("" if len(local) == 1 else local[-1]) + "@" + domain
 
 
-def find_visible_element(sb, selectors):
-    """按顺序查找第一个真正可见的页面元素，避免命中隐藏弹窗内的输入框"""
-    for sel in selectors:
-        try:
-            elements = sb.find_elements(sel)
-            for el in elements:
-                try:
-                    if el.is_displayed():
-                        return el
-                except Exception:
-                    continue
-        except Exception:
-            continue
-    return None
+def safe_fill(sb, el, text: str):
+    """优先真实键入，若前端受控输入框未同步值则用原生 setter 兜底"""
+    try:
+        el.click()
+        el.clear()
+        el.send_keys(text)
+    except Exception:
+        pass
+    try:
+        cur_val = sb.execute_script("return arguments[0].value || '';", el)
+        if cur_val != text:
+            sb.execute_script("""
+                var inp = arguments[0];
+                var val = arguments[1];
+                var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                setter.call(inp, val);
+                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                inp.dispatchEvent(new Event('change', { bubbles: true }));
+            """, el, text)
+    except Exception:
+        pass
 
 
 # ============================================================
@@ -47,7 +54,7 @@ def find_visible_element(sb, selectors):
 # ============================================================
 
 _raw_account = os.environ.get("KERIT_ACCOUNT", "").strip()
-_parts = [p.strip() for p in _raw_account.split(",")]
+_parts = [p.strip() for p in _raw_account.split(",", 2)]
 if len(_parts) < 2 or not _parts[0]:
     raise ValueError("KERIT_ACCOUNT 格式错误，应为: 邮箱,Kerit登录密码 或 邮箱,Kerit登录密码,Gmail应用密码")
 
@@ -55,7 +62,6 @@ KERIT_EMAIL    = _parts[0]
 KERIT_PASSWORD = _parts[1]
 GMAIL_PASSWORD = _parts[2].replace(" ", "") if len(_parts) >= 3 else ""
 
-# 代理配置（由 GitHub Actions 工作流的 sing-box 或 GOST 监听本地 127.0.0.1:8080）
 PROXY_CONFIG = (os.getenv("PROXY_NODE") or os.getenv("GOST_PROXY") or "").strip()
 PROXY_HOST   = "127.0.0.1"
 PROXY_PORT   = int(os.getenv("GOST_PORT", "8080"))
@@ -79,7 +85,6 @@ else:
 # ============================================================
 
 def get_local_proxy(max_retries=5):
-    """检查工作流启动的本地代理端口是否就绪"""
     if not PROXY_CONFIG:
         print("⚠️ 未配置 PROXY_NODE / GOST_PROXY，使用直连模式")
         return None, None
@@ -250,7 +255,184 @@ def fetch_otp_from_gmail(wait_seconds=60) -> str:
 
 
 # ============================================================
-# Turnstile 工具函数（严格校验祖先节点可见性）
+# 毫秒级 DOM 定位器（兼容 Shadow DOM 与 iframe）
+# ============================================================
+
+LOCATE_LOGIN_JS = """
+(function() {
+    function collect(root, out) {
+        if (!root) return;
+        var nodes = root.querySelectorAll('input, button, [role="button"]');
+        for (var i = 0; i < nodes.length; i++) out.push(nodes[i]);
+        var all = root.querySelectorAll('*');
+        for (var j = 0; j < all.length; j++) {
+            if (all[j].shadowRoot) collect(all[j].shadowRoot, out);
+        }
+    }
+
+    function isVisible(el) {
+        if (!el) return false;
+        var r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        var cur = el;
+        while (cur && cur.nodeType === 1) {
+            var s = window.getComputedStyle(cur);
+            if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') === 0) {
+                return false;
+            }
+            cur = cur.parentElement;
+        }
+        return true;
+    }
+
+    var allEls = [];
+    collect(document, allEls);
+
+    var visibleInputs = [];
+    var visibleButtons = [];
+    for (var i = 0; i < allEls.length; i++) {
+        var el = allEls[i];
+        var tag = el.tagName.toLowerCase();
+        if (tag === 'input') {
+            var t = (el.getAttribute('type') || 'text').toLowerCase();
+            if (['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].indexOf(t) !== -1) continue;
+            if ((el.getAttribute('name') || '').indexOf('turnstile') !== -1) continue;
+            if (isVisible(el)) visibleInputs.push(el);
+        } else {
+            if (isVisible(el)) visibleButtons.push(el);
+        }
+    }
+
+    var emailEl = null;
+    var pwdEl = null;
+    for (var k = 0; k < visibleInputs.length; k++) {
+        var inp = visibleInputs[k];
+        var t = (inp.getAttribute('type') || 'text').toLowerCase();
+        var meta = (
+            (inp.getAttribute('name') || '') + ' ' +
+            (inp.getAttribute('id') || '') + ' ' +
+            (inp.getAttribute('placeholder') || '') + ' ' +
+            (inp.getAttribute('aria-label') || '') + ' ' +
+            (inp.getAttribute('autocomplete') || '')
+        ).toLowerCase();
+
+        if (!pwdEl && (t === 'password' || meta.indexOf('pass') !== -1)) {
+            pwdEl = inp;
+        } else if (!emailEl && (t === 'email' || meta.indexOf('email') !== -1 || meta.indexOf('@') !== -1 || meta.indexOf('user') !== -1)) {
+            emailEl = inp;
+        }
+    }
+
+    if (!emailEl && visibleInputs.length >= 1) {
+        emailEl = visibleInputs.find(function(x) { return x !== pwdEl; }) || null;
+    }
+    if (!pwdEl && visibleInputs.length >= 2) {
+        pwdEl = visibleInputs.find(function(x) { return x !== emailEl; }) || null;
+    }
+
+    var signinBtn = null;
+    for (var b = 0; b < visibleButtons.length; b++) {
+        var btn = visibleButtons[b];
+        var txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
+        if (txt === 'sign in' || txt.indexOf('sign in') !== -1 || txt === 'log in' || txt === 'login') {
+            signinBtn = btn;
+            break;
+        }
+    }
+    if (!signinBtn) {
+        signinBtn = visibleButtons.find(function(btn) {
+            return (btn.getAttribute('type') || '').toLowerCase() === 'submit';
+        }) || null;
+    }
+
+    return { email: emailEl, password: pwdEl, signin: signinBtn };
+})()
+"""
+
+
+def locate_login_form(sb):
+    """在主文档和所有 iframe 中快速查找可见登录表单"""
+    try:
+        sb.driver.switch_to.default_content()
+        res = sb.execute_script(LOCATE_LOGIN_JS) or {}
+        if res.get("email") and res.get("password"):
+            return res
+
+        iframes = sb.driver.find_elements("tag name", "iframe")
+        for idx, frame in enumerate(iframes):
+            try:
+                sb.driver.switch_to.default_content()
+                sb.driver.switch_to.frame(frame)
+                res = sb.execute_script(LOCATE_LOGIN_JS) or {}
+                if res.get("email") and res.get("password"):
+                    print(f"✅ 在第 {idx + 1} 个 iframe 中定位到登录表单")
+                    return res
+            except Exception:
+                continue
+        sb.driver.switch_to.default_content()
+    except Exception as e:
+        print(f"⚠️ 定位登录表单异常：{e}")
+    return {}
+
+
+def locate_otp_form(sb):
+    """快速检测是否存在二次验证码输入框"""
+    try:
+        return sb.execute_script("""
+            (function() {
+                var inputs = Array.from(document.querySelectorAll('input')).filter(function(el) {
+                    var r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    var s = window.getComputedStyle(el);
+                    if (s.display === 'none' || s.visibility === 'hidden') return false;
+                    var meta = ((el.className || '') + ' ' + (el.name || '') + ' ' + (el.autocomplete || '') + ' ' + (el.placeholder || '')).toLowerCase();
+                    return meta.indexOf('otp') !== -1 || meta.indexOf('one-time-code') !== -1 || meta.indexOf('code') !== -1;
+                });
+                var btn = Array.from(document.querySelectorAll('button')).find(function(b) {
+                    var t = (b.innerText || '').toLowerCase();
+                    return t.indexOf('verify') !== -1 || t.indexOf('continue') !== -1 || b.type === 'submit';
+                }) || null;
+                return { inputs: inputs, button: btn };
+            })()
+        """) or {}
+    except Exception:
+        return {}
+
+
+def dump_page_debug(sb):
+    """失败时输出页面基础 DOM 诊断信息"""
+    try:
+        sb.driver.switch_to.default_content()
+        info = sb.execute_script("""
+            (function(){
+                var inputs = Array.from(document.querySelectorAll('input')).map(function(el){
+                    var r = el.getBoundingClientRect();
+                    return {
+                        type: el.type, name: el.name, id: el.id,
+                        placeholder: el.placeholder,
+                        w: Math.round(r.width), h: Math.round(r.height)
+                    };
+                });
+                var iframes = Array.from(document.querySelectorAll('iframe')).map(function(f){
+                    return f.src || '(no-src)';
+                });
+                return {
+                    url: location.href,
+                    title: document.title,
+                    input_count: inputs.length,
+                    inputs: inputs.slice(0, 10),
+                    iframe_count: iframes.length,
+                    iframes: iframes.slice(0, 10)
+                };
+            })()
+        """)
+        print(f"🔎 页面诊断: {json.dumps(info, ensure_ascii=False)}")
+    except Exception as e:
+        print(f"⚠️ 页面诊断获取失败: {e}")
+
+
+# ============================================================
+# Turnstile 工具函数
 # ============================================================
 
 TURNSTILE_LOCATOR_JS = """
@@ -273,7 +455,7 @@ TURNSTILE_LOCATOR_JS = """
     var iframes = document.querySelectorAll('iframe');
     for (var i = 0; i < iframes.length; i++) {
         var src = iframes[i].src || '';
-        if (src.includes('cloudflare') || src.includes('turnstile')) {
+        if (src.indexOf('cloudflare') !== -1 || src.indexOf('turnstile') !== -1) {
             if (isTrulyVisible(iframes[i])) {
                 var rect = iframes[i].getBoundingClientRect();
                 return {
@@ -489,8 +671,12 @@ def do_renew(sb, ip_info=None, email=None):
         renew_clicked = False
         for _ in range(10):
             try:
-                btns = sb.find_elements("a, button")
-                btn = next((b for b in btns if b.is_displayed() and "Renew Server" in (b.text or "")), None)
+                btn = sb.execute_script("""
+                    return Array.from(document.querySelectorAll('a, button')).find(function(b) {
+                        var r = b.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0 && (b.innerText || '').indexOf('Renew Server') !== -1;
+                    }) || null;
+                """)
                 if btn:
                     btn.click()
                     renew_clicked = True
@@ -603,34 +789,19 @@ def run_script():
         except Exception:
             print("⚠️ IP验证超时，跳过")
 
-        # ── 打开登录页 ───────────────────────────────────────
+        # ── 打开登录页并定位表单 ─────────────────────────────
         print("🔑 打开登录页面...")
         sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
         time.sleep(3)
 
-        email_selectors = [
-            'input[placeholder*="alex@"]',
-            'input[type="email"]',
-            'input[name="email"]',
-            '#email-input',
-        ]
-        pwd_selectors = [
-            'input[type="password"]',
-            'input[name="password"]',
-            '#password-input',
-        ]
-
-        # 先检查登录表单是否已直接出现；仅当表单被拦截未出现时，才处理前置 Turnstile
-        email_el = None
-        pwd_el = None
+        form = {}
         for _ in range(15):
-            email_el = find_visible_element(sb, email_selectors)
-            pwd_el = find_visible_element(sb, pwd_selectors)
-            if email_el and pwd_el:
+            form = locate_login_form(sb)
+            if form.get("email") and form.get("password"):
                 break
             time.sleep(1)
 
-        if not (email_el and pwd_el):
+        if not (form.get("email") and form.get("password")):
             print("🛡️ 未直接看到登录表单，检查是否存在前置 Turnstile...")
             if turnstile_exists(sb):
                 if not solve_turnstile(sb):
@@ -638,43 +809,40 @@ def run_script():
                     send_tg("❌ 登录页Turnstile验证失败", ip_info=ip_info, email=MASKED_EMAIL)
                     return
                 time.sleep(2)
-            email_el = find_visible_element(sb, email_selectors)
-            pwd_el = find_visible_element(sb, pwd_selectors)
+                form = locate_login_form(sb)
 
-        if not (email_el and pwd_el):
+        if not (form.get("email") and form.get("password")):
             print("❌ 登录表单加载失败")
+            dump_page_debug(sb)
             sb.save_screenshot("kerit_no_login_form.png")
             send_tg("❌ 登录表单加载失败", ip_info=ip_info, email=MASKED_EMAIL)
             return
 
         # ── 填写邮箱与密码 ───────────────────────────────────
-        email_el.click()
-        email_el.clear()
-        email_el.send_keys(KERIT_EMAIL)
+        safe_fill(sb, form["email"], KERIT_EMAIL)
         print(f"✅ 已填入邮箱：{MASKED_EMAIL}")
 
-        pwd_el.click()
-        pwd_el.clear()
-        pwd_el.send_keys(KERIT_PASSWORD)
+        safe_fill(sb, form["password"], KERIT_PASSWORD)
         print("✅ 已填入密码")
         time.sleep(1)
 
         # ── 点击 Sign in ─────────────────────────────────────
-        print("🚀 点击 Sign in...")
-        signin_btn = find_visible_element(sb, [
-            '//button[normalize-space(.)="Sign in"]',
-            '//button[contains(., "Sign in")]',
-            'button[type="submit"]',
-        ])
-        if not signin_btn:
+        if not form.get("signin"):
             print("❌ Sign in 按钮缺失")
+            dump_page_debug(sb)
             sb.save_screenshot("kerit_no_signin_btn.png")
             send_tg("❌ Sign in 按钮缺失", ip_info=ip_info, email=MASKED_EMAIL)
             return
 
-        signin_btn.click()
+        print("🚀 点击 Sign in...")
+        try:
+            form["signin"].click()
+        except Exception:
+            sb.execute_script("arguments[0].click();", form["signin"])
+
         print("⏳ 等待登录响应...")
         time.sleep(5)
+        sb.driver.switch_to.default_content()
         sb.save_screenshot("after_signin.png")
 
         # 若提交后弹出可见 Turnstile
@@ -687,13 +855,9 @@ def run_script():
             time.sleep(2)
 
         # 若提交后要求输入邮箱 OTP 验证码
-        otp_el = find_visible_element(sb, [
-            '.otp-input',
-            'input[autocomplete="one-time-code"]',
-            'input[name*="otp"]',
-            'input[name*="code"]',
-        ])
-        if otp_el:
+        otp_form = locate_otp_form(sb)
+        otp_inputs = otp_form.get("inputs") or []
+        if otp_inputs:
             print("📨 检测到二次验证码界面...")
             if not GMAIL_PASSWORD:
                 print("❌ 需要邮箱验证码，但 KERIT_ACCOUNT 未提供第 3 段 Gmail 应用密码")
@@ -709,31 +873,27 @@ def run_script():
                 send_tg("❌ Gmail OTP获取超时", ip_info=ip_info, email=MASKED_EMAIL)
                 return
 
-            otp_inputs = [el for el in sb.find_elements('.otp-input') if el.is_displayed()]
             if len(otp_inputs) >= 4:
                 for i, char in enumerate(code[:len(otp_inputs)]):
-                    otp_inputs[i].send_keys(char)
+                    safe_fill(sb, otp_inputs[i], char)
                     time.sleep(0.1)
             else:
-                otp_el.send_keys(code)
+                safe_fill(sb, otp_inputs[0], code)
 
-            verify_btn = find_visible_element(sb, [
-                '//button[contains(., "Verify")]',
-                '//button[contains(., "Continue")]',
-                'button[type="submit"]',
-            ])
-            if verify_btn:
-                verify_btn.click()
+            if otp_form.get("button"):
+                otp_form["button"].click()
             time.sleep(5)
 
-        # 确认是否已离开登录页
+        # 确认是否已离开登录表单
         logged_in = False
         for _ in range(20):
-            if not find_visible_element(sb, pwd_selectors):
+            check = locate_login_form(sb)
+            if not check.get("password"):
                 logged_in = True
                 break
             time.sleep(0.5)
 
+        sb.driver.switch_to.default_content()
         cur_url = sb.get_current_url()
         if not logged_in:
             print(f"❌ 登录未成功，当前 URL：{cur_url}")
