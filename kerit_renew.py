@@ -18,32 +18,49 @@ from seleniumbase import SB
 
 def mask_email(email_str: str) -> str:
     """掩码邮箱：保留第一个字符和@前最后一个字符，其他用*替代"""
-    parts = email_str.split("@")
-    local = parts[0]
-    domain = parts[1]
-
+    if "@" not in email_str:
+        return "***"
+    local, domain = email_str.split("@", 1)
     if len(local) > 2:
         return local[0] + "*" * (len(local) - 2) + local[-1] + "@" + domain
-    else:
-        return local[0] + "*" * max(0, len(local) - 1) + ("" if len(local) == 1 else local[-1]) + "@" + domain
+    return local[0] + "*" * max(0, len(local) - 1) + ("" if len(local) == 1 else local[-1]) + "@" + domain
+
+
+def find_visible_element(sb, selectors):
+    """按顺序查找第一个真正可见的页面元素，避免命中隐藏弹窗内的输入框"""
+    for sel in selectors:
+        try:
+            elements = sb.find_elements(sel)
+            for el in elements:
+                try:
+                    if el.is_displayed():
+                        return el
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    return None
 
 
 # ============================================================
 # 配置（从环境变量读取）
 # ============================================================
 
-_parts = [p.strip() for p in os.environ["KERIT_ACCOUNT"].split(",")]
+_raw_account = os.environ.get("KERIT_ACCOUNT", "").strip()
+_parts = [p.strip() for p in _raw_account.split(",")]
+if len(_parts) < 2 or not _parts[0]:
+    raise ValueError("KERIT_ACCOUNT 格式错误，应为: 邮箱,Kerit登录密码 或 邮箱,Kerit登录密码,Gmail应用密码")
+
 KERIT_EMAIL    = _parts[0]
-KERIT_PASSWORD = _parts[1] if len(_parts) >= 2 else ""
+KERIT_PASSWORD = _parts[1]
 GMAIL_PASSWORD = _parts[2].replace(" ", "") if len(_parts) >= 3 else ""
 
-GOST_PROXY = (os.getenv("PROXY_NODE") or os.getenv("GOST_PROXY") or "").strip()
-GOST_HOST  = "127.0.0.1"
-GOST_PORT  = int(os.getenv("GOST_PORT", "8080"))
+# 代理配置（由 GitHub Actions 工作流的 sing-box 或 GOST 监听本地 127.0.0.1:8080）
+PROXY_CONFIG = (os.getenv("PROXY_NODE") or os.getenv("GOST_PROXY") or "").strip()
+PROXY_HOST   = "127.0.0.1"
+PROXY_PORT   = int(os.getenv("GOST_PORT", "8080"))
 
-# 邮箱掩码
-MASKED_EMAIL = mask_email(KERIT_EMAIL)
-
+MASKED_EMAIL   = mask_email(KERIT_EMAIL)
 LOGIN_URL      = "https://billing.kerit.cloud/"
 FREE_PANEL_URL = "https://billing.kerit.cloud/free_panel"
 
@@ -58,42 +75,35 @@ else:
 
 
 # ============================================================
-# GOST 本地代理检测与 IP 查询
+# 本地代理检测与 IP 查询
 # ============================================================
 
-def get_gost_proxy(max_retries=5):
-    """
-    检查工作流启动的 GOST 本地 HTTP 代理端口是否就绪。
-    返回 (requests_proxy, sb_proxy)：
-      - requests_proxy: "http://127.0.0.1:8080"
-      - sb_proxy: "127.0.0.1:8080"
-    """
-    if not GOST_PROXY:
-        print("⚠️ 未配置 GOST_PROXY，使用直连模式")
+def get_local_proxy(max_retries=5):
+    """检查工作流启动的本地代理端口是否就绪"""
+    if not PROXY_CONFIG:
+        print("⚠️ 未配置 PROXY_NODE / GOST_PROXY，使用直连模式")
         return None, None
 
     for attempt in range(1, max_retries + 1):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(2)
-            if s.connect_ex((GOST_HOST, GOST_PORT)) == 0:
-                req_proxy = f"http://{GOST_HOST}:{GOST_PORT}"
-                sb_proxy = f"{GOST_HOST}:{GOST_PORT}"
-                print(f"✅ 检测到 GOST 本地代理已就绪：{req_proxy}")
+            if s.connect_ex((PROXY_HOST, PROXY_PORT)) == 0:
+                req_proxy = f"http://{PROXY_HOST}:{PROXY_PORT}"
+                sb_proxy = f"{PROXY_HOST}:{PROXY_PORT}"
+                print(f"✅ 检测到本地代理已就绪：{req_proxy}")
                 return req_proxy, sb_proxy
-        print(f"⏳ 等待 GOST 代理端口 {GOST_HOST}:{GOST_PORT} 就绪 ({attempt}/{max_retries})...")
+        print(f"⏳ 等待本地代理端口 {PROXY_HOST}:{PROXY_PORT} 就绪 ({attempt}/{max_retries})...")
         time.sleep(2)
 
-    print("⚠️ GOST 本地代理未响应，将回退为直连模式")
+    print("⚠️ 本地代理未响应，将回退为直连模式")
     return None, None
 
 
 def mask_ip(ip: str) -> str:
-    """脱敏 IP 地址"""
     return ip.rsplit(".", 1)[0] + ".***"
 
 
 def check_ip(proxy: str = None) -> str:
-    """检查落地 IP，明确指出是否使用了代理"""
     try:
         proxies = {"http": proxy, "https": proxy} if proxy else None
         r = requests.get(
@@ -169,10 +179,6 @@ def fetch_otp_from_gmail(wait_seconds=60) -> str:
         mail.login(KERIT_EMAIL, GMAIL_PASSWORD)
     except imaplib.IMAP4.error as e:
         print(f"❌ Gmail 认证失败: {e}")
-        print("💡 请检查:")
-        print("   1. KERIT_ACCOUNT 环境变量是否正确（邮箱,16位应用专用密码）")
-        print("   2. Gmail 是否启用了 IMAP 访问")
-        print("   3. 是否使用了应用专用密码而非 Google 账户登录密码")
         raise TimeoutError(f"Gmail 认证失败: {e}")
 
     spam_folder = None
@@ -180,35 +186,26 @@ def fetch_otp_from_gmail(wait_seconds=60) -> str:
     for f in folder_list:
         decoded = f.decode("utf-8", errors="ignore")
         if any(k in decoded for k in ["Spam", "Junk", "垃圾", "spam", "junk"]):
-            match = re.search(r'"([^"]+)"\s*$', decoded)
-            if not match:
-                match = re.search(r'(\S+)\s*$', decoded)
+            match = re.search(r'"([^"]+)"\s*$', decoded) or re.search(r'(\S+)\s*$', decoded)
             if match:
                 spam_folder = match.group(1).strip('"')
-                print("🗑️ 检查Gmail垃圾邮箱")
                 break
 
-    folders_to_check = ["INBOX"]
-    if spam_folder:
-        folders_to_check.append(spam_folder)
-    else:
-        print("⚠️ 未找到垃圾邮箱")
-
+    folders_to_check = ["INBOX"] + ([spam_folder] if spam_folder else [])
     seen_uids = {}
     for folder in folders_to_check:
         try:
             status, _ = mail.select(folder)
-            if status != "OK":
-                raise Exception(f"select失败: {status}")
-            _, data = mail.uid("search", None, "ALL")
-            seen_uids[folder] = set(data[0].split())
-        except Exception as e:
-            print(f"⚠️ 文件夹异常 {folder}: {e}")
+            if status == "OK":
+                _, data = mail.uid("search", None, "ALL")
+                seen_uids[folder] = set(data[0].split())
+            else:
+                seen_uids[folder] = set()
+        except Exception:
             seen_uids[folder] = set()
 
     while time.time() < deadline:
         time.sleep(5)
-
         for folder in folders_to_check:
             try:
                 status, _ = mail.select(folder)
@@ -239,50 +236,55 @@ def fetch_otp_from_gmail(wait_seconds=60) -> str:
                     else:
                         body = msg.get_payload(decode=True).decode("utf-8", errors="ignore")
 
-                    otp = re.search(r'\b(\d{4})\b', body)
+                    otp = re.search(r'\b(\d{4,6})\b', body)
                     if otp:
                         code = otp.group(1)
                         print(f"✅ Gmail OTP: {code}")
                         mail.logout()
                         return code
-
             except Exception as e:
                 print(f"⚠️ 检查{folder}出错: {e}")
-                continue
 
     mail.logout()
     raise TimeoutError("❌ Gmail超时")
 
 
 # ============================================================
-# Turnstile 工具函数
+# Turnstile 工具函数（严格校验祖先节点可见性）
 # ============================================================
 
-EXPAND_POPUP_JS = """
+TURNSTILE_LOCATOR_JS = """
 (function() {
-    var turnstileInput = document.querySelector('input[name="cf-turnstile-response"]');
-    if (!turnstileInput) return;
-    var el = turnstileInput;
-    for (var i = 0; i < 20; i++) {
-        el = el.parentElement;
-        if (!el) break;
-        var style = window.getComputedStyle(el);
-        if (style.overflow === 'hidden' || style.overflowX === 'hidden' || style.overflowY === 'hidden') {
-            el.style.overflow = 'visible';
+    function isTrulyVisible(el) {
+        if (!el) return false;
+        var rect = el.getBoundingClientRect();
+        if (rect.width <= 50 || rect.height <= 30) return false;
+        var cur = el;
+        while (cur && cur.nodeType === 1) {
+            var s = window.getComputedStyle(cur);
+            if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') === 0) {
+                return false;
+            }
+            cur = cur.parentElement;
         }
-        el.style.minWidth = 'max-content';
+        return true;
     }
+
     var iframes = document.querySelectorAll('iframe');
-    iframes.forEach(function(iframe) {
-        if (iframe.src && iframe.src.includes('challenges.cloudflare.com')) {
-            iframe.style.width = '300px';
-            iframe.style.height = '65px';
-            iframe.style.minWidth = '300px';
-            iframe.style.visibility = 'visible';
-            iframe.style.opacity = '1';
+    for (var i = 0; i < iframes.length; i++) {
+        var src = iframes[i].src || '';
+        if (src.includes('cloudflare') || src.includes('turnstile')) {
+            if (isTrulyVisible(iframes[i])) {
+                var rect = iframes[i].getBoundingClientRect();
+                return {
+                    click_x: Math.round(rect.x + 30),
+                    click_y: Math.round(rect.y + rect.height / 2)
+                };
+            }
         }
-    });
-})();
+    }
+    return null;
+})()
 """
 
 
@@ -295,10 +297,7 @@ def xdotool_click(x, y):
         )
         wids = [w for w in result.stdout.strip().split('\n') if w]
         if wids:
-            subprocess.run(
-                ["xdotool", "windowactivate", wids[-1]],
-                timeout=2, stderr=subprocess.DEVNULL
-            )
+            subprocess.run(["xdotool", "windowactivate", wids[-1]], timeout=2, stderr=subprocess.DEVNULL)
             time.sleep(0.2)
         subprocess.run(["xdotool", "mousemove", str(x), str(y)], timeout=2, check=True)
         time.sleep(0.15)
@@ -309,58 +308,17 @@ def xdotool_click(x, y):
         print(f"⚠️ xdotool点击失败：{e}")
         return False
 
-def turnstile_exists(sb) -> bool:
-    """仅当页面存在真正可见的 Cloudflare Turnstile iframe 时返回 True"""
-    try:
-        return bool(sb.execute_script("""
-            (function(){
-                var iframes = document.querySelectorAll('iframe');
-                for (var i = 0; i < iframes.length; i++) {
-                    var src = iframes[i].src || '';
-                    if (src.includes('cloudflare') || src.includes('turnstile')) {
-                        var style = window.getComputedStyle(iframes[i]);
-                        var rect = iframes[i].getBoundingClientRect();
-                        if (style.display !== 'none' &&
-                            style.visibility !== 'hidden' &&
-                            parseFloat(style.opacity || '1') > 0 &&
-                            rect.width > 50 && rect.height > 30) {
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            })()
-        """))
-    except Exception:
-        return False
-
 
 def get_turnstile_coords(sb):
-    """仅从可见的 Turnstile iframe 计算坐标，不再回退点击父容器"""
     try:
-        return sb.execute_script("""
-            (function(){
-                var iframes = document.querySelectorAll('iframe');
-                for (var i = 0; i < iframes.length; i++) {
-                    var src = iframes[i].src || '';
-                    if (src.includes('cloudflare') || src.includes('turnstile')) {
-                        var style = window.getComputedStyle(iframes[i]);
-                        var rect = iframes[i].getBoundingClientRect();
-                        if (style.display !== 'none' &&
-                            style.visibility !== 'hidden' &&
-                            rect.width > 50 && rect.height > 30) {
-                            return {
-                                click_x: Math.round(rect.x + 30),
-                                click_y: Math.round(rect.y + rect.height / 2)
-                            };
-                        }
-                    }
-                }
-                return null;
-            })()
-        """)
+        return sb.execute_script(TURNSTILE_LOCATOR_JS)
     except Exception:
         return None
+
+
+def turnstile_exists(sb) -> bool:
+    return get_turnstile_coords(sb) is not None
+
 
 def get_window_offset(sb):
     try:
@@ -390,101 +348,50 @@ def get_window_offset(sb):
             return win_x, win_y, toolbar
     except Exception:
         pass
-    try:
-        info = sb.execute_script("""
-            (function(){
-                return {
-                    screenX: window.screenX || 0,
-                    screenY: window.screenY || 0,
-                    outer: window.outerHeight,
-                    inner: window.innerHeight
-                };
-            })()
-        """)
-        toolbar = info['outer'] - info['inner']
-        if not (30 <= toolbar <= 200):
-            toolbar = 87
-        return info['screenX'], info['screenY'], toolbar
-    except Exception:
-        return 0, 0, 87
-
-
-def check_token(sb) -> bool:
-    try:
-        return sb.execute_script("""
-            (function(){
-                var input = document.querySelector('input[name="cf-turnstile-response"]');
-                return input && input.value && input.value.length > 20;
-            })()
-        """)
-    except Exception:
-        return False
+    return 0, 0, 87
 
 
 def get_token_value(sb) -> str:
     try:
         token = sb.execute_script("""
             (function(){
-                var input = document.querySelector('input[name="cf-turnstile-response"]');
-                return (input && input.value) ? input.value : '';
+                var inputs = document.querySelectorAll('input[name="cf-turnstile-response"]');
+                for (var i = 0; i < inputs.length; i++) {
+                    if (inputs[i].value && inputs[i].value.length > 20) {
+                        return inputs[i].value;
+                    }
+                }
+                return '';
             })()
         """)
-        if token and len(token) > 20:
-            return token
+        return token or ''
     except Exception:
-        pass
-    return ''
+        return ''
 
 
-def turnstile_exists(sb) -> bool:
-    try:
-        return sb.execute_script(
-            "(function(){ return document.querySelector('input[name=\"cf-turnstile-response\"]') !== null; })()"
-        )
-    except Exception:
-        return False
+def check_token(sb) -> bool:
+    return len(get_token_value(sb)) > 20
 
 
 def solve_turnstile(sb, max_attempts=3) -> bool:
-    # 等待 Turnstile iframe 在代理网络下充分渲染
-    time.sleep(3)
-
+    time.sleep(2)
     for attempt in range(1, max_attempts + 1):
-        for _ in range(2):
-            sb.execute_script(EXPAND_POPUP_JS)
-            sb.execute_script("""
-                (function() {
-                    var el = document.querySelector('input[name="cf-turnstile-response"]');
-                    if (el && el.parentElement) {
-                        el.parentElement.scrollIntoView({block: 'center', inline: 'center'});
-                    }
-                })();
-            """)
-            time.sleep(0.5)
-
         if check_token(sb):
             print("✅ Token已存在")
             return True
 
         coords = get_turnstile_coords(sb)
         if not coords:
-            print(f"⚠️ 第{attempt}次未获取到Turnstile坐标，等待重试...")
+            print(f"⚠️ 第{attempt}次未找到可见Turnstile框，等待重试...")
             time.sleep(2)
             continue
 
-        # 保存点击前截图，方便排查是否渲染完整
-        if attempt == 1:
-            sb.save_screenshot("turnstile_before.png")
-
         win_x, win_y, toolbar = get_window_offset(sb)
-        # 重试时微调横向偏移，防止复选框位置偏差
-        offset_x = (attempt - 1) * 6
-        abs_x = coords['click_x'] + win_x + offset_x
+        abs_x = coords['click_x'] + win_x + (attempt - 1) * 6
         abs_y = coords['click_y'] + win_y + toolbar
-        print(f"🖱️ 第{attempt}/{max_attempts}次点击Token: ({abs_x}, {abs_y})")
+        print(f"🖱️ 第{attempt}/{max_attempts}次点击Turnstile: ({abs_x}, {abs_y})")
         xdotool_click(abs_x, abs_y)
 
-        # 每次点击后等待最多 12 秒
         for _ in range(24):
             time.sleep(0.5)
             if check_token(sb):
@@ -500,7 +407,6 @@ def solve_turnstile(sb, max_attempts=3) -> bool:
 
 
 def extract_remaining_days(sb) -> int:
-    """从 expiry-display 元素读取剩余天数"""
     try:
         return sb.execute_script("""
             (function(){
@@ -521,15 +427,24 @@ def do_renew(sb, ip_info=None, email=None):
     sb.open(FREE_PANEL_URL)
     time.sleep(4)
     sb.save_screenshot("free_panel.png")
+    print(f"📍 续期页 URL: {sb.get_current_url()}")
 
     server_id = sb.execute_script(
         "(function(){ return typeof serverData !== 'undefined' ? serverData.id : null; })()"
     )
     if not server_id:
-        print("❌ serverData.id缺失")
+        print("❌ serverData.id缺失（后台页面结构可能已改版）")
+        try:
+            title = sb.get_title()
+            body_preview = sb.get_text("body")[:300].replace("\n", " | ")
+            print(f"📄 页面标题: {title}")
+            print(f"📄 页面内容摘要: {body_preview}")
+        except Exception:
+            pass
         sb.save_screenshot("no_server_id.png")
-        send_tg("❌ serverData.id缺失，续期失败", ip_info=ip_info, email=email)
+        send_tg("❌ serverData.id缺失，请查看 free_panel.png 截图", ip_info=ip_info, email=email)
         return
+
     print(f"🆔 服务器ID: {server_id}")
 
     initial_count = sb.execute_script("""
@@ -551,8 +466,7 @@ def do_renew(sb, ip_info=None, email=None):
     if need <= 0:
         print("🎉 已达上限7/7，无需续期")
         sb.save_screenshot("renew_full.png")
-        remaining = extract_remaining_days(sb)
-        send_tg("✅ 无需续期（已达上限 7/7）", server_id, remaining, ip_info=ip_info, email=email)
+        send_tg("✅ 无需续期（已达上限 7/7）", server_id, initial_remaining, ip_info=ip_info, email=email)
         return
 
     for attempt in range(need):
@@ -572,12 +486,11 @@ def do_renew(sb, ip_info=None, email=None):
             return
 
         print(f"🔁 第{attempt + 1}/{need}次续期...")
-
         renew_clicked = False
         for _ in range(10):
             try:
                 btns = sb.find_elements("a, button")
-                btn = next((b for b in btns if "Renew Server" in (b.text or "")), None)
+                btn = next((b for b in btns if b.is_displayed() and "Renew Server" in (b.text or "")), None)
                 if btn:
                     btn.click()
                     renew_clicked = True
@@ -594,10 +507,9 @@ def do_renew(sb, ip_info=None, email=None):
             return
 
         time.sleep(2)
-
         print("⏳ 等待Turnstile...")
         for _ in range(20):
-            if turnstile_exists(sb):
+            if turnstile_exists(sb) or check_token(sb):
                 print("🛡️ 检测到Turnstile")
                 break
             time.sleep(1)
@@ -638,7 +550,7 @@ def do_renew(sb, ip_info=None, email=None):
             else:
                 print(f"❌ 续期失败: {result}")
         except Exception:
-            print("✅ 续期成功")
+            print(f"ℹ️ 续期响应: {result}")
 
         try:
             sb.execute_script("document.querySelector('[data-bs-dismiss=\"modal\"]')?.click();")
@@ -672,8 +584,7 @@ def do_renew(sb, ip_info=None, email=None):
 
 def run_script():
     print("🔧 启动浏览器...")
-
-    req_proxy, sb_proxy = get_gost_proxy(max_retries=5)
+    req_proxy, sb_proxy = get_local_proxy(max_retries=5)
 
     print(f"🔍 正在检查 IP 信息（使用代理: {bool(req_proxy)}）...")
     ip_info = check_ip(req_proxy)
@@ -697,90 +608,92 @@ def run_script():
         sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
         time.sleep(3)
 
-        # 仅当出现可见 Turnstile 时才处理
-        print("🛡️ 检查可见 Cloudflare Turnstile...")
-        if turnstile_exists(sb):
-            print("🛡️ 检测到可见 Turnstile，尝试通过...")
-            if not solve_turnstile(sb):
-                sb.save_screenshot("kerit_cf_fail.png")
-                send_tg("❌ 登录页Turnstile验证失败", ip_info=ip_info, email=MASKED_EMAIL)
-                return
-            time.sleep(2)
-        else:
-            print("✅ 无可见 Turnstile，继续登录")
+        email_selectors = [
+            'input[placeholder*="alex@"]',
+            'input[type="email"]',
+            'input[name="email"]',
+            '#email-input',
+        ]
+        pwd_selectors = [
+            'input[type="password"]',
+            'input[name="password"]',
+            '#password-input',
+        ]
 
-        # ── 填写邮箱与密码 ───────────────────────────────────
-        email_sel = 'input[type="email"], input[name="email"], #email-input, input[placeholder*="@"]'
-        pwd_sel   = 'input[type="password"], input[name="password"], #password-input'
+        # 先检查登录表单是否已直接出现；仅当表单被拦截未出现时，才处理前置 Turnstile
+        email_el = None
+        pwd_el = None
+        for _ in range(15):
+            email_el = find_visible_element(sb, email_selectors)
+            pwd_el = find_visible_element(sb, pwd_selectors)
+            if email_el and pwd_el:
+                break
+            time.sleep(1)
 
-        print("📭 等待登录表单...")
-        try:
-            sb.wait_for_element_visible(email_sel, timeout=20)
-            sb.wait_for_element_visible(pwd_sel, timeout=20)
-        except Exception:
+        if not (email_el and pwd_el):
+            print("🛡️ 未直接看到登录表单，检查是否存在前置 Turnstile...")
+            if turnstile_exists(sb):
+                if not solve_turnstile(sb):
+                    sb.save_screenshot("kerit_cf_fail.png")
+                    send_tg("❌ 登录页Turnstile验证失败", ip_info=ip_info, email=MASKED_EMAIL)
+                    return
+                time.sleep(2)
+            email_el = find_visible_element(sb, email_selectors)
+            pwd_el = find_visible_element(sb, pwd_selectors)
+
+        if not (email_el and pwd_el):
             print("❌ 登录表单加载失败")
             sb.save_screenshot("kerit_no_login_form.png")
             send_tg("❌ 登录表单加载失败", ip_info=ip_info, email=MASKED_EMAIL)
             return
 
-        sb.type(email_sel, KERIT_EMAIL)
+        # ── 填写邮箱与密码 ───────────────────────────────────
+        email_el.click()
+        email_el.clear()
+        email_el.send_keys(KERIT_EMAIL)
         print(f"✅ 已填入邮箱：{MASKED_EMAIL}")
 
-        if not KERIT_PASSWORD:
-            print("❌ KERIT_ACCOUNT 未提供登录密码（格式应为: 邮箱,Kerit密码[,Gmail应用密码]）")
-            send_tg("❌ 未配置 Kerit 登录密码", ip_info=ip_info, email=MASKED_EMAIL)
-            return
-
-        sb.type(pwd_sel, KERIT_PASSWORD)
+        pwd_el.click()
+        pwd_el.clear()
+        pwd_el.send_keys(KERIT_PASSWORD)
         print("✅ 已填入密码")
+        time.sleep(1)
 
         # ── 点击 Sign in ─────────────────────────────────────
         print("🚀 点击 Sign in...")
-        login_clicked = False
-        for sel in [
+        signin_btn = find_visible_element(sb, [
             '//button[normalize-space(.)="Sign in"]',
             '//button[contains(., "Sign in")]',
             'button[type="submit"]',
-        ]:
-            try:
-                if sb.is_element_visible(sel):
-                    sb.click(sel)
-                    login_clicked = True
-                    break
-            except Exception:
-                continue
-
-        if not login_clicked:
+        ])
+        if not signin_btn:
             print("❌ Sign in 按钮缺失")
             sb.save_screenshot("kerit_no_signin_btn.png")
             send_tg("❌ Sign in 按钮缺失", ip_info=ip_info, email=MASKED_EMAIL)
             return
 
-        # ── 等待登录结果（兼容直登或二次 OTP 验证） ──────────
+        signin_btn.click()
         print("⏳ 等待登录响应...")
-        time.sleep(4)
+        time.sleep(5)
         sb.save_screenshot("after_signin.png")
 
-        # 如果点击 Sign in 后才弹出可见 Turnstile
+        # 若提交后弹出可见 Turnstile
         if turnstile_exists(sb):
-            print("🛡️ 提交后检测到可见 Turnstile...")
+            print("🛡️ 提交后检测到可见 Turnstile，尝试通过...")
             if not solve_turnstile(sb):
                 sb.save_screenshot("kerit_cf_after_signin_fail.png")
                 send_tg("❌ 提交后Turnstile验证失败", ip_info=ip_info, email=MASKED_EMAIL)
                 return
             time.sleep(2)
 
-        # 检查是否需要邮箱 OTP 二次验证
-        otp_visible = False
-        for otp_sel in ['.otp-input', 'input[autocomplete="one-time-code"]', 'input[name*="otp"]', 'input[name*="code"]']:
-            try:
-                if sb.is_element_visible(otp_sel):
-                    otp_visible = True
-                    break
-            except Exception:
-                continue
-
-        if otp_visible:
+        # 若提交后要求输入邮箱 OTP 验证码
+        otp_el = find_visible_element(sb, [
+            '.otp-input',
+            'input[autocomplete="one-time-code"]',
+            'input[name*="otp"]',
+            'input[name*="code"]',
+        ])
+        if otp_el:
             print("📨 检测到二次验证码界面...")
             if not GMAIL_PASSWORD:
                 print("❌ 需要邮箱验证码，但 KERIT_ACCOUNT 未提供第 3 段 Gmail 应用密码")
@@ -796,53 +709,45 @@ def run_script():
                 send_tg("❌ Gmail OTP获取超时", ip_info=ip_info, email=MASKED_EMAIL)
                 return
 
-            otp_inputs = sb.find_elements('.otp-input')
+            otp_inputs = [el for el in sb.find_elements('.otp-input') if el.is_displayed()]
             if len(otp_inputs) >= 4:
                 for i, char in enumerate(code[:len(otp_inputs)]):
-                    sb.execute_script(f"""
-                        (function() {{
-                            var inputs = document.querySelectorAll('.otp-input');
-                            var inp = inputs[{i}];
-                            if (!inp) return;
-                            var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-                            setter.call(inp, '{char}');
-                            inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                            inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                        }})();
-                    """)
+                    otp_inputs[i].send_keys(char)
                     time.sleep(0.1)
             else:
-                sb.type('input[autocomplete="one-time-code"], input[name*="otp"], input[name*="code"]', code)
+                otp_el.send_keys(code)
 
-            for sel in ['//button[contains(., "Verify")]', '//button[contains(., "Continue")]', 'button[type="submit"]']:
-                try:
-                    if sb.is_element_visible(sel):
-                        sb.click(sel)
-                        break
-                except Exception:
-                    continue
-            time.sleep(4)
+            verify_btn = find_visible_element(sb, [
+                '//button[contains(., "Verify")]',
+                '//button[contains(., "Continue")]',
+                'button[type="submit"]',
+            ])
+            if verify_btn:
+                verify_btn.click()
+            time.sleep(5)
 
-        # 确认是否已离开登录表单
+        # 确认是否已离开登录页
         logged_in = False
-        for _ in range(30):
-            try:
-                cur_url = sb.get_current_url()
-                still_has_pwd = sb.is_element_visible(pwd_sel)
-                if not still_has_pwd:
-                    print(f"✅ 登录成功！当前页面：{cur_url}")
-                    logged_in = True
-                    break
-            except Exception:
-                pass
+        for _ in range(20):
+            if not find_visible_element(sb, pwd_selectors):
+                logged_in = True
+                break
             time.sleep(0.5)
 
+        cur_url = sb.get_current_url()
         if not logged_in:
-            print(f"❌ 登录未成功，当前 URL：{sb.get_current_url()}")
+            print(f"❌ 登录未成功，当前 URL：{cur_url}")
+            try:
+                err_text = sb.get_text("body")[:300].replace("\n", " | ")
+                print(f"📄 页面提示摘要：{err_text}")
+            except Exception:
+                pass
             sb.save_screenshot("kerit_login_timeout.png")
-            send_tg("❌ 登录失败（请检查密码或查看截图）", ip_info=ip_info, email=MASKED_EMAIL)
+            send_tg("❌ 登录失败，请查看 after_signin.png", ip_info=ip_info, email=MASKED_EMAIL)
             return
 
+        print(f"✅ 登录成功！当前 URL：{cur_url}")
+        sb.save_screenshot("dashboard.png")
         do_renew(sb, ip_info, MASKED_EMAIL)
 
 
