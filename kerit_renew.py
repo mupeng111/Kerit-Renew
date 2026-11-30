@@ -432,31 +432,54 @@ def turnstile_exists(sb) -> bool:
         return False
 
 
-def solve_turnstile(sb) -> bool:
-    for _ in range(3):
-        sb.execute_script(EXPAND_POPUP_JS)
-        time.sleep(0.5)
+def solve_turnstile(sb, max_attempts=3) -> bool:
+    # 等待 Turnstile iframe 在代理网络下充分渲染
+    time.sleep(3)
 
-    if check_token(sb):
-        print("✅ Token已存在")
-        return True
+    for attempt in range(1, max_attempts + 1):
+        for _ in range(2):
+            sb.execute_script(EXPAND_POPUP_JS)
+            sb.execute_script("""
+                (function() {
+                    var el = document.querySelector('input[name="cf-turnstile-response"]');
+                    if (el && el.parentElement) {
+                        el.parentElement.scrollIntoView({block: 'center', inline: 'center'});
+                    }
+                })();
+            """)
+            time.sleep(0.5)
 
-    coords = get_turnstile_coords(sb)
-    if not coords:
-        print("❌ 无法获取坐标")
-        return False
-
-    win_x, win_y, toolbar = get_window_offset(sb)
-    abs_x = coords['click_x'] + win_x
-    abs_y = coords['click_y'] + win_y + toolbar
-    print(f"🖱️ 点击Token: ({abs_x}, {abs_y})")
-    xdotool_click(abs_x, abs_y)
-
-    for _ in range(30):
-        time.sleep(0.5)
         if check_token(sb):
-            print("✅ Cloudflare Token通过")
+            print("✅ Token已存在")
             return True
+
+        coords = get_turnstile_coords(sb)
+        if not coords:
+            print(f"⚠️ 第{attempt}次未获取到Turnstile坐标，等待重试...")
+            time.sleep(2)
+            continue
+
+        # 保存点击前截图，方便排查是否渲染完整
+        if attempt == 1:
+            sb.save_screenshot("turnstile_before.png")
+
+        win_x, win_y, toolbar = get_window_offset(sb)
+        # 重试时微调横向偏移，防止复选框位置偏差
+        offset_x = (attempt - 1) * 6
+        abs_x = coords['click_x'] + win_x + offset_x
+        abs_y = coords['click_y'] + win_y + toolbar
+        print(f"🖱️ 第{attempt}/{max_attempts}次点击Token: ({abs_x}, {abs_y})")
+        xdotool_click(abs_x, abs_y)
+
+        # 每次点击后等待最多 12 秒
+        for _ in range(24):
+            time.sleep(0.5)
+            if check_token(sb):
+                print("✅ Cloudflare Token通过")
+                return True
+
+        print(f"⚠️ 第{attempt}次点击后未通过，准备重试...")
+        time.sleep(2)
 
     print("❌ Cloudflare Token超时")
     sb.save_screenshot("turnstile_fail.png")
