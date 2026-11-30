@@ -648,10 +648,37 @@ def do_renew(sb, ip_info=None, email=None):
             email=email
         )
 
-
 # ============================================================
 # 主流程
 # ============================================================
+
+def wait_turnstile_ready(sb, max_wait=12):
+    """等待登录页隐藏 Turnstile 初始化完成或生成 Token"""
+    start = time.time()
+    while time.time() - start < max_wait:
+        state = sb.execute_script("""
+            return (function() {
+                var inp = document.querySelector('input[name="cf-turnstile-response"]');
+                var valLen = (inp && inp.value) ? inp.value.length : 0;
+                return {
+                    has_api: typeof window.turnstile !== 'undefined',
+                    has_input: !!inp,
+                    token_len: valLen
+                };
+            })();
+        """) or {}
+
+        if state.get("token_len", 0) > 20:
+            print(f"✅ 登录页无感验证 Token 已就绪（长度: {state['token_len']}）")
+            return
+        # 组件已挂载且已停留满 8 秒即可提交
+        if state.get("has_api") and state.get("has_input") and (time.time() - start >= 8):
+            print("✅ 登录页验证组件已就绪")
+            return
+        time.sleep(1)
+
+    print("ℹ️ 验证组件等待结束，准备提交登录")
+
 
 def run_script():
     print("🔧 启动浏览器...")
@@ -674,93 +701,112 @@ def run_script():
         except Exception:
             print("⚠️ IP验证超时，跳过")
 
-        # ── 打开登录页（断开驱动 6 秒让后台验证初始化） ──────
-        print("🔑 打开登录页面...")
-        sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
-        ensure_connected(sb)
-        time.sleep(2)
-
+        # ── 登录流程（若按钮卡转圈自动重试 1 次） ────────────
         email_sel = '#login-email'
         pwd_sel   = '#login-form input[type="password"]'
         btn_sel   = '#login-btn'
-
-        try:
-            sb.wait_for_element_visible(email_sel, timeout=20)
-            sb.wait_for_element_visible(pwd_sel, timeout=20)
-        except Exception as e:
-            print(f"❌ 登录表单加载失败: {e}")
-            sb.save_screenshot("kerit_no_login_form.png")
-            send_tg("❌ 登录表单加载失败", ip_info=ip_info, email=MASKED_EMAIL)
-            return
-
-        # ── 填写邮箱与密码 ───────────────────────────────────
-        safe_type(sb, email_sel, KERIT_EMAIL)
-        print(f"✅ 已填入邮箱：{MASKED_EMAIL}")
-
-        safe_type(sb, pwd_sel, KERIT_PASSWORD)
-        print("✅ 已填入密码")
-        time.sleep(3)
-
-        # ── 点击 Sign in ─────────────────────────────────────
-        print("🚀 点击 Sign in (#login-btn)...")
-        try:
-            sb.click(btn_sel)
-        except Exception:
-            sb.execute_script("document.querySelector('#login-btn')?.click();")
-
-        print("⏳ 等待登录响应...")
-        time.sleep(5)
-        sb.save_screenshot("after_signin.png")
-
-        # 检查登录状态与 2FA
-        status = sb.execute_script("""
-            return (function() {
-                var err = document.getElementById('login-error');
-                var tfa = document.getElementById('login-2fa');
-                var tfaVisible = false;
-                if (tfa) {
-                    var s = window.getComputedStyle(tfa);
-                    tfaVisible = s.display !== 'none' && s.visibility !== 'hidden';
-                }
-                return {
-                    url: location.href,
-                    error: err ? (err.innerText || '').trim() : '',
-                    tfa_visible: tfaVisible
-                };
-            })();
-        """) or {}
-        print(f"📋 登录后状态: {json.dumps(status, ensure_ascii=False)}")
-
-        if status.get("tfa_visible"):
-            print("📨 检测到 #login-2fa 二次验证界面...")
-            if not GMAIL_PASSWORD:
-                print("❌ 需要邮箱验证码，但 KERIT_ACCOUNT 未提供第 3 段 Gmail 应用密码")
-                send_tg("❌ 登录触发 2FA，请补充 Gmail 应用密码", ip_info=ip_info, email=MASKED_EMAIL)
-                return
-            try:
-                code = fetch_otp_from_gmail(wait_seconds=60)
-            except TimeoutError as e:
-                print(e)
-                send_tg("❌ Gmail OTP获取超时", ip_info=ip_info, email=MASKED_EMAIL)
-                return
-            safe_type(sb, '#login-2fa input', code)
-            sb.execute_script("document.querySelector('#login-form button[type=\"submit\"]')?.click();")
-            time.sleep(5)
-
         logged_in = False
-        for _ in range(20):
-            still_login = sb.execute_script("return !!document.getElementById('login-email');")
-            if not still_login:
-                logged_in = True
+        last_err  = "登录响应超时（按钮持续转圈）"
+
+        for login_attempt in range(1, 3):
+            print(f"🔑 打开登录页面（第 {login_attempt}/2 次尝试）...")
+            sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
+            ensure_connected(sb)
+            time.sleep(2)
+
+            try:
+                sb.wait_for_element_visible(email_sel, timeout=20)
+                sb.wait_for_element_visible(pwd_sel, timeout=20)
+            except Exception as e:
+                last_err = f"登录表单加载失败: {e}"
+                print(f"❌ {last_err}")
+                sb.save_screenshot(f"kerit_no_login_form_{login_attempt}.png")
+                continue
+
+            safe_type(sb, email_sel, KERIT_EMAIL)
+            print(f"✅ 已填入邮箱：{MASKED_EMAIL}")
+
+            safe_type(sb, pwd_sel, KERIT_PASSWORD)
+            print("✅ 已填入密码")
+
+            # 给后台隐藏验证留足加载与执行时间
+            wait_turnstile_ready(sb, max_wait=12)
+
+            print("🚀 点击 Sign in (#login-btn)...")
+            try:
+                sb.click(btn_sel)
+            except Exception:
+                sb.execute_script("document.querySelector('#login-btn')?.click();")
+
+            print("⏳ 等待登录响应（最长 35 秒）...")
+            tfa_handled = False
+            for sec in range(1, 36):
+                time.sleep(1)
+                status = sb.execute_script("""
+                    return (function() {
+                        var err = document.getElementById('login-error');
+                        var tfa = document.getElementById('login-2fa');
+                        var btn = document.getElementById('login-btn');
+                        var tfaVisible = false;
+                        if (tfa) {
+                            var s = window.getComputedStyle(tfa);
+                            tfaVisible = s.display !== 'none' && s.visibility !== 'hidden';
+                        }
+                        return {
+                            url: location.href,
+                            has_email_input: !!document.getElementById('login-email'),
+                            error: err ? (err.innerText || '').trim() : '',
+                            tfa_visible: tfaVisible,
+                            btn_disabled: btn ? !!btn.disabled : false
+                        };
+                    })();
+                """) or {}
+
+                if sec == 5:
+                    sb.save_screenshot(f"after_signin_{login_attempt}.png")
+
+                # 1. 已跳转进入后台
+                if "/dashboard" in status.get("url", "") or not status.get("has_email_input", True):
+                    logged_in = True
+                    break
+
+                # 2. 触发 2FA 二次验证
+                if status.get("tfa_visible") and not tfa_handled:
+                    tfa_handled = True
+                    print("📨 检测到 #login-2fa 二次验证界面...")
+                    if not GMAIL_PASSWORD:
+                        last_err = "登录触发 2FA，但 KERIT_ACCOUNT 未提供第 3 段 Gmail 应用密码"
+                        print(f"❌ {last_err}")
+                        send_tg(f"❌ {last_err}", ip_info=ip_info, email=MASKED_EMAIL)
+                        return
+                    try:
+                        code = fetch_otp_from_gmail(wait_seconds=60)
+                    except TimeoutError as e:
+                        print(e)
+                        send_tg("❌ Gmail OTP获取超时", ip_info=ip_info, email=MASKED_EMAIL)
+                        return
+                    safe_type(sb, '#login-2fa input', code)
+                    sb.execute_script("document.querySelector('#login-form button[type=\"submit\"]')?.click();")
+                    continue
+
+                # 3. 出现明确报错
+                if status.get("error"):
+                    last_err = status["error"]
+                    print(f"⚠️ 登录报错: {last_err}")
+                    break
+
+            if logged_in:
                 break
-            time.sleep(0.5)
+
+            sb.save_screenshot(f"kerit_login_timeout_{login_attempt}.png")
+            if login_attempt < 2:
+                print(f"🔁 第 {login_attempt} 次未完成登录（{last_err}），3 秒后刷新重试...")
+                time.sleep(3)
 
         cur_url = sb.get_current_url()
         if not logged_in:
-            err_msg = status.get("error") or "未知原因"
-            print(f"❌ 登录未成功，当前 URL：{cur_url}，页面错误提示：{err_msg}")
-            sb.save_screenshot("kerit_login_timeout.png")
-            send_tg(f"❌ 登录失败：{err_msg}", ip_info=ip_info, email=MASKED_EMAIL)
+            print(f"❌ 登录未成功，当前 URL：{cur_url}，原因：{last_err}")
+            send_tg(f"❌ 登录失败：{last_err}", ip_info=ip_info, email=MASKED_EMAIL)
             return
 
         print(f"✅ 登录成功！当前 URL：{cur_url}")
