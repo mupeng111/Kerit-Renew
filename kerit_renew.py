@@ -74,9 +74,9 @@ PROXY_CONFIG = (os.getenv("PROXY_NODE") or os.getenv("GOST_PROXY") or "").strip(
 PROXY_HOST   = "127.0.0.1"
 PROXY_PORT   = int(os.getenv("GOST_PORT", "8080"))
 
-MASKED_EMAIL   = mask_email(KERIT_EMAIL)
-LOGIN_URL      = "https://billing.kerit.cloud/"
-FREE_PANEL_URL = "https://billing.kerit.cloud/free_panel"
+MASKED_EMAIL  = mask_email(KERIT_EMAIL)
+LOGIN_URL     = "https://billing.kerit.cloud/"
+DASHBOARD_URL = "https://billing.kerit.cloud/dashboard"
 
 _tg_raw = os.environ.get("TG_BOT", "").strip()
 if _tg_raw and "," in _tg_raw:
@@ -142,7 +142,7 @@ def now_str():
     return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
 
-def send_tg(result, server_id=None, remaining=None, ip_info=None, email=None):
+def send_tg(result, server_name=None, remaining=None, ip_info=None, email=None):
     lines = [
         "🎮 Kerit 服务器续期通知",
         f"🕐 运行时间: {now_str()}",
@@ -153,10 +153,10 @@ def send_tg(result, server_id=None, remaining=None, ip_info=None, email=None):
         lines.append(f"📮 邮箱: {tg_user_link}")
 
     lines.append(f"📊 续期结果: {result}")
-    if server_id is not None:
-        lines.append(f"🖥 服务器ID: {server_id}")
-    if remaining is not None:
-        lines.append(f"⏱️ 剩余天数: {remaining}天")
+    if server_name:
+        lines.append(f"🖥 服务器: {server_name}")
+    if remaining:
+        lines.append(f"⏱️ 剩余时长: {remaining}")
     if ip_info:
         lines.append(f"🌐 IP信息: {ip_info}")
     msg = "\n".join(lines)
@@ -263,44 +263,8 @@ def fetch_otp_from_gmail(wait_seconds=60) -> str:
 
 
 # ============================================================
-# Turnstile / Captcha 工具函数（均带显式 return）
+# xdotool 与 hCaptcha 处理
 # ============================================================
-
-TURNSTILE_LOCATOR_JS = """
-return (function() {
-    function isTrulyVisible(el) {
-        if (!el) return false;
-        var rect = el.getBoundingClientRect();
-        if (rect.width <= 50 || rect.height <= 30) return false;
-        var cur = el;
-        while (cur && cur.nodeType === 1) {
-            var s = window.getComputedStyle(cur);
-            if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') === 0) {
-                return false;
-            }
-            cur = cur.parentElement;
-        }
-        return true;
-    }
-
-    var iframes = document.querySelectorAll('iframe');
-    for (var i = 0; i < iframes.length; i++) {
-        var src = iframes[i].src || '';
-        if (src.indexOf('cloudflare') !== -1 || src.indexOf('turnstile') !== -1 || src.indexOf('hcaptcha') !== -1) {
-            if (isTrulyVisible(iframes[i])) {
-                var rect = iframes[i].getBoundingClientRect();
-                return {
-                    src: src,
-                    click_x: Math.round(rect.x + 30),
-                    click_y: Math.round(rect.y + rect.height / 2)
-                };
-            }
-        }
-    }
-    return null;
-})();
-"""
-
 
 def xdotool_click(x, y):
     x, y = int(x), int(y)
@@ -316,22 +280,11 @@ def xdotool_click(x, y):
         subprocess.run(["xdotool", "mousemove", str(x), str(y)], timeout=2, check=True)
         time.sleep(0.15)
         subprocess.run(["xdotool", "click", "1"], timeout=2, check=True)
-        print("📐 坐标点击成功")
+        print(f"📐 坐标点击成功: ({x}, {y})")
         return True
     except Exception as e:
         print(f"⚠️ xdotool点击失败：{e}")
         return False
-
-
-def get_turnstile_coords(sb):
-    try:
-        return sb.execute_script(TURNSTILE_LOCATOR_JS)
-    except Exception:
-        return None
-
-
-def turnstile_exists(sb) -> bool:
-    return get_turnstile_coords(sb) is not None
 
 
 def get_window_offset(sb):
@@ -365,16 +318,28 @@ def get_window_offset(sb):
     return 0, 0, 87
 
 
-def get_token_value(sb) -> str:
+def get_hcaptcha_token(sb) -> str:
+    """获取页面当前 hCaptcha 或 Turnstile 响应 Token"""
     try:
         token = sb.execute_script("""
-            return (function(){
-                var inputs = document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="h-captcha-response"]');
-                for (var i = 0; i < inputs.length; i++) {
-                    if (inputs[i].value && inputs[i].value.length > 20) {
-                        return inputs[i].value;
-                    }
+            return (function() {
+                var els = document.querySelectorAll(
+                    'textarea[name="h-captcha-response"], input[name="h-captcha-response"], input[name="cf-turnstile-response"]'
+                );
+                for (var i = 0; i < els.length; i++) {
+                    if (els[i].value && els[i].value.length > 20) return els[i].value;
                 }
+                var iframes = document.querySelectorAll('iframe[data-hcaptcha-response]');
+                for (var j = 0; j < iframes.length; j++) {
+                    var v = iframes[j].getAttribute('data-hcaptcha-response');
+                    if (v && v.length > 20) return v;
+                }
+                try {
+                    if (window.hcaptcha && typeof window.hcaptcha.getResponse === 'function') {
+                        var h = window.hcaptcha.getResponse();
+                        if (h && h.length > 20) return h;
+                    }
+                } catch (e) {}
                 return '';
             })();
         """)
@@ -383,316 +348,310 @@ def get_token_value(sb) -> str:
         return ''
 
 
-def check_token(sb) -> bool:
-    return len(get_token_value(sb)) > 20
+def locate_hcaptcha_checkbox(sb):
+    """定位可见的 hCaptcha 勾选框 iframe 并滚动居中"""
+    try:
+        return sb.execute_script("""
+            return (function() {
+                var iframes = document.querySelectorAll('iframe');
+                for (var i = 0; i < iframes.length; i++) {
+                    var src = (iframes[i].src || '').toLowerCase();
+                    if (src.indexOf('hcaptcha') === -1 && src.indexOf('turnstile') === -1) continue;
+                    var s = window.getComputedStyle(iframes[i]);
+                    var r = iframes[i].getBoundingClientRect();
+                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') === 0) continue;
+                    if (r.width >= 200 && r.height >= 50 && r.height <= 140) {
+                        iframes[i].scrollIntoView({ block: 'center', inline: 'center' });
+                        var r2 = iframes[i].getBoundingClientRect();
+                        return {
+                            click_x: Math.round(r2.x + 28),
+                            click_y: Math.round(r2.y + r2.height / 2),
+                            w: Math.round(r2.width),
+                            h: Math.round(r2.height)
+                        };
+                    }
+                }
+                return null;
+            })();
+        """)
+    except Exception:
+        return None
 
 
-def solve_turnstile(sb, max_attempts=3) -> bool:
-    time.sleep(2)
+def is_hcaptcha_challenge_open(sb) -> bool:
+    """检测 hCaptcha 是否弹出了图片选择验证窗口"""
+    try:
+        return bool(sb.execute_script("""
+            return (function() {
+                var iframes = document.querySelectorAll('iframe');
+                for (var i = 0; i < iframes.length; i++) {
+                    var src = (iframes[i].src || '').toLowerCase();
+                    if (src.indexOf('hcaptcha') === -1) continue;
+                    var r = iframes[i].getBoundingClientRect();
+                    if (r.width > 250 && r.height > 250) {
+                        var cur = iframes[i];
+                        var visible = true;
+                        while (cur && cur.nodeType === 1) {
+                            var s = window.getComputedStyle(cur);
+                            if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') === 0) {
+                                visible = false;
+                                break;
+                            }
+                            cur = cur.parentElement;
+                        }
+                        if (visible) return true;
+                    }
+                }
+                return false;
+            })();
+        """))
+    except Exception:
+        return False
+
+
+def solve_hcaptcha(sb, max_attempts=2) -> str:
+    """
+    尝试点击 hCaptcha 复选框。
+    返回: 'passed' | 'challenge' | 'failed'
+    """
+    if len(get_hcaptcha_token(sb)) > 20:
+        print("✅ hCaptcha Token 已就绪")
+        return "passed"
+
     for attempt in range(1, max_attempts + 1):
-        if check_token(sb):
-            print("✅ Token已存在")
-            return True
+        coords = None
+        for _ in range(10):
+            coords = locate_hcaptcha_checkbox(sb)
+            if coords:
+                break
+            time.sleep(1)
 
-        coords = get_turnstile_coords(sb)
         if not coords:
-            print(f"⚠️ 第{attempt}次未找到可见验证码框，等待重试...")
-            time.sleep(2)
+            print(f"⚠️ 第{attempt}次未找到可见 hCaptcha 复选框")
             continue
 
+        time.sleep(0.5)
         win_x, win_y, toolbar = get_window_offset(sb)
-        abs_x = coords['click_x'] + win_x + (attempt - 1) * 6
-        abs_y = coords['click_y'] + win_y + toolbar
-        print(f"🖱️ 第{attempt}/{max_attempts}次点击验证码: ({abs_x}, {abs_y})")
+        abs_x = coords["click_x"] + win_x
+        abs_y = coords["click_y"] + win_y + toolbar
+        print(f"🖱️ 第{attempt}/{max_attempts}次点击 hCaptcha 复选框: ({abs_x}, {abs_y})")
         xdotool_click(abs_x, abs_y)
 
-        for _ in range(24):
+        challenge_seen_at = None
+        for _ in range(30):
             time.sleep(0.5)
-            if check_token(sb):
-                print("✅ 验证码 Token 通过")
-                return True
+            if len(get_hcaptcha_token(sb)) > 20:
+                print("✅ hCaptcha 验证直接通过！")
+                return "passed"
+            if is_hcaptcha_challenge_open(sb):
+                if challenge_seen_at is None:
+                    challenge_seen_at = time.time()
+                elif time.time() - challenge_seen_at >= 2.5:
+                    print("⚠️ hCaptcha 弹出了图片选择验证，纯点击无法自动通过")
+                    sb.save_screenshot("hcaptcha_challenge.png")
+                    return "challenge"
 
-        print(f"⚠️ 第{attempt}次点击后未通过，准备重试...")
+        print(f"⚠️ 第{attempt}次勾选后未拿到 Token，重试...")
         time.sleep(2)
 
-    print("❌ 验证码 Token 超时")
-    sb.save_screenshot("turnstile_fail.png")
+    sb.save_screenshot("hcaptcha_fail.png")
+    return "failed"
+
+
+# ============================================================
+# 新版 Free Hosting 续期流程
+# ============================================================
+
+def parse_free_hosting_state(sb) -> dict:
+    """解析新版 Free Hosting 面板上的服务器名称、剩余时间、天数与心跳次数"""
+    text = sb.execute_script("return document.body ? document.body.innerText : '';") or ""
+    server_match = re.search(r'(\[FREE\]\s*[^\n]+)', text)
+    time_match = re.search(r'(\d+d\s+\d+h\s+\d+m|\d+h\s+\d+m)', text)
+    days_match = re.search(r'(\d+)\s+of\s+7\s+days\s+left', text, re.IGNORECASE)
+    hb_match = re.search(r'(\d+)\s+heartbeats?\s+left', text, re.IGNORECASE)
+
+    btn_info = sb.execute_script("""
+        return (function() {
+            var btn = Array.from(document.querySelectorAll('button, a')).find(function(b) {
+                var r = b.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                return (b.innerText || '').toLowerCase().indexOf('send a heartbeat') !== -1;
+            });
+            if (!btn) return { exists: false, disabled: true, text: '' };
+            var isDis = !!btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.className.indexOf('disabled') !== -1;
+            return { exists: true, disabled: isDis, text: (btn.innerText || '').trim().replace(/\\s+/g, ' ') };
+        })();
+    """) or {"exists": False, "disabled": True, "text": ""}
+
+    return {
+        "server_name": server_match.group(1).strip() if server_match else "Free Server",
+        "time_remaining": time_match.group(1).strip() if time_match else "未知",
+        "days_left": int(days_match.group(1)) if days_match else None,
+        "heartbeats_left": int(hb_match.group(1)) if hb_match else None,
+        "btn_exists": btn_info["exists"],
+        "btn_disabled": btn_info["disabled"],
+        "btn_text": btn_info["text"],
+    }
+
+
+def open_free_hosting_tab(sb) -> bool:
+    """在 Dashboard 左侧导航栏点击进入 Free Hosting 面板"""
+    if "/dashboard" not in sb.get_current_url():
+        sb.open(DASHBOARD_URL)
+        time.sleep(3)
+        ensure_connected(sb)
+
+    print("🔄 点击左侧导航栏「Free Hosting」...")
+    clicked = sb.execute_script("""
+        return (function() {
+            var nodes = Array.from(document.querySelectorAll('a, button, li, div'));
+            var target = nodes.find(function(el) {
+                var r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0 || r.width > 350) return false;
+                var txt = (el.innerText || '').trim().replace(/\\s+/g, ' ');
+                return txt === 'Free Hosting' || txt === 'Free Hosting FREE';
+            });
+            if (target) {
+                target.click();
+                return true;
+            }
+            return false;
+        })();
+    """)
+    if not clicked:
+        print("❌ 未找到「Free Hosting」导航入口")
+        sb.save_screenshot("no_free_hosting_nav.png")
+        return False
+
+    for _ in range(15):
+        time.sleep(1)
+        ready = sb.execute_script("""
+            return (document.body.innerText || '').indexOf('Free Discord Bot Hosting') !== -1
+                || (document.body.innerText || '').toLowerCase().indexOf('send a heartbeat') !== -1;
+        """)
+        if ready:
+            time.sleep(2)
+            sb.save_screenshot("free_hosting.png")
+            return True
+
+    sb.save_screenshot("free_hosting_timeout.png")
     return False
 
 
-def extract_remaining_days(sb) -> int:
-    try:
-        return sb.execute_script("""
-            return (function(){
-                var el = document.getElementById('expiry-display');
-                return el ? parseInt(el.innerText || "0") : 0;
-            })();
-        """) or 0
-    except Exception:
-        return 0
-
-
-def dump_dashboard_links(sb):
-    """打印当前页面可见按钮与链接，便于适配改版后的后台"""
-    try:
-        items = sb.execute_script("""
-            return Array.from(document.querySelectorAll('a, button')).map(function(el) {
-                var r = el.getBoundingClientRect();
-                if (r.width <= 0 || r.height <= 0) return null;
-                var txt = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
-                var href = el.getAttribute('href') || '';
-                return txt ? (href ? txt + ' -> ' + href : txt) : null;
-            }).filter(Boolean).slice(0, 25);
-        """)
-        print(f"🔎 页面按钮/链接: {json.dumps(items, ensure_ascii=False)}")
-    except Exception as e:
-        print(f"⚠️ 获取页面链接失败: {e}")
-
-
-# ============================================================
-# 续期流程
-# ============================================================
-
 def do_renew(sb, ip_info=None, email=None):
-    print("🔄 跳转续期页...")
-    sb.open(FREE_PANEL_URL)
-    time.sleep(4)
-    ensure_connected(sb)
-    sb.save_screenshot("free_panel.png")
-    print(f"📍 续期页 URL: {sb.get_current_url()}")
-
-    server_id = sb.execute_script(
-        "return typeof serverData !== 'undefined' ? serverData.id : null;"
-    )
-    if not server_id:
-        print("❌ serverData.id缺失（后台页面结构可能已改版）")
-        try:
-            print(f"📄 页面标题: {sb.get_title()}")
-            body_preview = sb.get_text("body")[:300].replace("\n", " | ")
-            print(f"📄 页面内容摘要: {body_preview}")
-            dump_dashboard_links(sb)
-        except Exception:
-            pass
-        sb.save_screenshot("no_server_id.png")
-        send_tg("❌ serverData.id缺失，请查看 dashboard.png 和 free_panel.png", ip_info=ip_info, email=email)
+    if not open_free_hosting_tab(sb):
+        send_tg("❌ 未能打开 Free Hosting 页面", ip_info=ip_info, email=email)
         return
 
-    print(f"🆔 服务器ID: {server_id}")
+    state = parse_free_hosting_state(sb)
+    print(f"📊 当前状态: {json.dumps(state, ensure_ascii=False)}")
 
-    initial_count = sb.execute_script("""
-        return (function(){
-            var el = document.getElementById('renewal-count');
-            return el ? parseInt(el.innerText || "0") : 0;
-        })();
-    """) or 0
-    initial_remaining = extract_remaining_days(sb)
-    need = 7 - initial_count
-    print(f"📊 当前进度: {initial_count}/7，剩余天数: {initial_remaining}天，本次需续期: {need}次")
-
-    if initial_remaining >= 7:
-        print("✅ 剩余天数已满7天，无需续期")
-        sb.save_screenshot("renew_skip.png")
-        send_tg("✅ 无需续期（剩余天数已满）", server_id, initial_remaining, ip_info=ip_info, email=email)
+    server_name = state["server_name"]
+    if not state["btn_exists"]:
+        print("❌ 未找到「Send a heartbeat」按钮")
+        send_tg("❌ 未找到续期按钮", server_name, state["time_remaining"], ip_info=ip_info, email=email)
         return
 
-    if need <= 0:
-        print("🎉 已达上限7/7，无需续期")
-        sb.save_screenshot("renew_full.png")
-        send_tg("✅ 无需续期（已达上限 7/7）", server_id, initial_remaining, ip_info=ip_info, email=email)
+    if state["days_left"] is not None and state["days_left"] >= 7:
+        print("✅ 剩余天数已满 7 天，无需续期")
+        send_tg("✅ 无需续期（剩余天数已满 7 天）", server_name, state["time_remaining"], ip_info=ip_info, email=email)
         return
 
-    for attempt in range(need):
-        count = sb.execute_script("""
-            return (function(){
-                var el = document.getElementById('renewal-count');
-                return el ? parseInt(el.innerText || "0") : 0;
+    if state["heartbeats_left"] == 0 or state["btn_disabled"]:
+        print("ℹ️ 本周已无可用心跳次数或按钮处于冷却状态")
+        send_tg("ℹ️ 当前无需/无法续期（本周无可用次数或冷却中）", server_name, state["time_remaining"], ip_info=ip_info, email=email)
+        return
+
+    max_runs = state["heartbeats_left"] if state["heartbeats_left"] is not None else 1
+    if state["days_left"] is not None:
+        max_runs = min(max_runs, max(1, 7 - state["days_left"]))
+
+    success_count = 0
+    for step in range(1, max_runs + 1):
+        print(f"💓 开始第 {step}/{max_runs} 次心跳续期...")
+
+        # 1. 处理 hCaptcha
+        cap_status = solve_hcaptcha(sb, max_attempts=2)
+        if cap_status == "challenge":
+            msg = f"⚠️ hCaptcha 弹出选图验证，已成功 {success_count} 次（建议更换干净住宅 IP 或接入打码 API）"
+            send_tg(msg, server_name, state["time_remaining"], ip_info=ip_info, email=email)
+            return
+        if cap_status != "passed":
+            msg = f"❌ hCaptcha 勾选超时，已成功 {success_count} 次"
+            send_tg(msg, server_name, state["time_remaining"], ip_info=ip_info, email=email)
+            return
+
+        # 2. 点击 Send a heartbeat 按钮
+        before_time = state["time_remaining"]
+        before_hb = state["heartbeats_left"]
+        clicked = sb.execute_script("""
+            return (function() {
+                var btn = Array.from(document.querySelectorAll('button, a')).find(function(b) {
+                    var r = b.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && (b.innerText || '').toLowerCase().indexOf('send a heartbeat') !== -1;
+                });
+                if (!btn) return false;
+                btn.setAttribute('data-kerit-bot', 'heartbeat');
+                return true;
             })();
-        """) or 0
-        print(f"📊 续期进度: {count}/7")
-
-        if count >= 7:
-            print("🎉 已达上限7/7，提前结束")
-            sb.save_screenshot("renew_full.png")
-            remaining = extract_remaining_days(sb)
-            send_tg("✅ 续期完成", server_id, remaining, ip_info=ip_info, email=email)
-            return
-
-        print(f"🔁 第{attempt + 1}/{need}次续期...")
-        renew_clicked = False
-        for _ in range(10):
-            found = sb.execute_script("""
-                return (function() {
-                    var btn = Array.from(document.querySelectorAll('a, button')).find(function(b) {
-                        var r = b.getBoundingClientRect();
-                        return r.width > 0 && r.height > 0 && (b.innerText || '').indexOf('Renew Server') !== -1;
-                    });
-                    if (btn) {
-                        btn.setAttribute('data-kerit-bot', 'renew');
-                        return true;
-                    }
-                    return false;
-                })();
-            """)
-            if found:
-                try:
-                    sb.click('[data-kerit-bot="renew"]')
-                except Exception:
-                    sb.execute_script("document.querySelector('[data-kerit-bot=\"renew\"]')?.click();")
-                renew_clicked = True
-                print("✅ 已点击「Renew Server」")
-                break
-            time.sleep(1)
-
-        if not renew_clicked:
-            print("❌ 续期按钮缺失")
-            sb.save_screenshot("no_renew_btn.png")
-            send_tg(f"❌ 续期按钮缺失，第{attempt + 1}次失败", server_id, ip_info=ip_info, email=email)
-            return
-
-        time.sleep(2)
-        print("⏳ 等待验证码...")
-        for _ in range(20):
-            if turnstile_exists(sb) or check_token(sb):
-                print("🛡️ 检测到验证码")
-                break
-            time.sleep(1)
-        else:
-            print("❌ 验证码未出现")
-            sb.save_screenshot(f"no_turnstile_{attempt}.png")
-            send_tg(f"❌ 验证码未出现，第{attempt + 1}次失败", server_id, ip_info=ip_info, email=email)
-            return
-
-        if not solve_turnstile(sb):
-            sb.save_screenshot(f"turnstile_fail_{attempt}.png")
-            send_tg(f"❌ 验证码验证失败，第{attempt + 1}次", server_id, ip_info=ip_info, email=email)
-            return
-
-        token = get_token_value(sb)
-        if not token:
-            print("❌ Token获取失败")
-            send_tg(f"❌ Token获取失败，第{attempt + 1}次", server_id, ip_info=ip_info, email=email)
-            return
-
-        print("🎯 提交续期...")
-        result = sb.execute_script(f"""
-            return (async function() {{
-                const res = await fetch('/api/renew', {{
-                    method: 'POST',
-                    headers: {{ 'Content-Type': 'application/json' }},
-                    credentials: 'include',
-                    body: JSON.stringify({{ id: '{server_id}', captcha: '{token}' }})
-                }});
-                const data = await res.json();
-                return JSON.stringify(data);
-            }})();
         """)
-        try:
-            res_obj = json.loads(result)
-            if res_obj.get('success') or res_obj == {}:
-                print("✅ 续期成功")
-            else:
-                print(f"❌ 续期失败: {result}")
-        except Exception:
-            print(f"ℹ️ 续期响应: {result}")
+        if not clicked:
+            print("❌ 找不到 Send a heartbeat 按钮")
+            break
 
         try:
-            sb.execute_script("document.querySelector('[data-bs-dismiss=\"modal\"]')?.click();")
+            sb.click('[data-kerit-bot="heartbeat"]')
         except Exception:
-            pass
+            sb.execute_script("document.querySelector('[data-kerit-bot=\"heartbeat\"]')?.click();")
+        print("🚀 已点击「Send a heartbeat」")
+
+        time.sleep(5)
+        sb.save_screenshot(f"after_heartbeat_{step}.png")
+
+        new_state = parse_free_hosting_state(sb)
+        print(f"📊 续期后状态: {json.dumps(new_state, ensure_ascii=False)}")
+
+        changed = (
+            new_state["time_remaining"] != before_time
+            or (before_hb is not None and new_state["heartbeats_left"] != before_hb)
+            or new_state["btn_disabled"]
+        )
+        if changed:
+            success_count += 1
+            print(f"✅ 第 {step} 次心跳续期生效！")
+        else:
+            print("⚠️ 点击后页面数值未变化，可能处于冷却期或被拦截，停止继续点击")
+            state = new_state
+            break
+
+        state = new_state
+        if state["btn_disabled"] or state["heartbeats_left"] == 0 or (state["days_left"] is not None and state["days_left"] >= 7):
+            print("🎉 已达到当前可续期上限")
+            break
 
         time.sleep(3)
-        sb.execute_script("window.location.reload();")
-        time.sleep(3)
 
-    sb.save_screenshot("renew_done.png")
-    final_count = sb.execute_script("""
-        return (function(){
-            var el = document.getElementById('renewal-count');
-            return el ? parseInt(el.innerText || "0") : 0;
-        })();
-    """) or 0
-    final_remaining = extract_remaining_days(sb)
-    print(f"📊 最终进度: {final_count}/7")
-    if final_count >= 7:
-        print("🎉 已达上限7/7")
-        send_tg("✅ 续期完成", server_id, final_remaining, ip_info=ip_info, email=email)
+    if success_count > 0:
+        send_tg(
+            f"✅ 续期成功（本次 +{success_count} 天）",
+            server_name,
+            state["time_remaining"],
+            ip_info=ip_info,
+            email=email
+        )
     else:
-        print(f"⚠️ 续期未达上限，当前{final_count}/7")
-        send_tg(f"⚠️ 续期未达上限（{final_count}/7）", server_id, final_remaining, ip_info=ip_info, email=email)
+        send_tg(
+            "⚠️ 已提交续期但剩余时长未变化，请查看 after_heartbeat_1.png",
+            server_name,
+            state["time_remaining"],
+            ip_info=ip_info,
+            email=email
+        )
 
 
 # ============================================================
 # 主流程
 # ============================================================
-
-def inspect_and_wait_captcha(sb, timeout=15) -> bool:
-    """诊断 #hcap-login 内部验证类型，并等待无感/交互式人机验证生成 Token"""
-    info = sb.execute_script("""
-        return (function() {
-            var box = document.getElementById('hcap-login');
-            var cfInp = document.querySelector('input[name="cf-turnstile-response"]');
-            var hcInp = document.querySelector('textarea[name="h-captcha-response"], input[name="h-captcha-response"]');
-            var rcInp = document.querySelector('textarea[name="g-recaptcha-response"], input[name="g-recaptcha-response"]');
-            var iframes = Array.from(document.querySelectorAll('iframe')).map(function(f) {
-                var r = f.getBoundingClientRect();
-                return {src: (f.src || '').slice(0, 90), w: Math.round(r.width), h: Math.round(r.height)};
-            });
-            return {
-                hcap_html: box ? box.innerHTML.slice(0, 250) : null,
-                turnstile_api: typeof window.turnstile !== 'undefined',
-                hcaptcha_api: typeof window.hcaptcha !== 'undefined',
-                grecaptcha_api: typeof window.grecaptcha !== 'undefined',
-                cf_len: cfInp && cfInp.value ? cfInp.value.length : 0,
-                hc_len: hcInp && hcInp.value ? hcInp.value.length : 0,
-                rc_len: rcInp && rcInp.value ? rcInp.value.length : 0,
-                iframes: iframes
-            };
-        })();
-    """)
-    print(f"🔎 验证组件诊断: {json.dumps(info, ensure_ascii=False)}")
-
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        token_len = sb.execute_script("""
-            return (function() {
-                var sels = [
-                    'input[name="cf-turnstile-response"]',
-                    'textarea[name="h-captcha-response"]',
-                    'input[name="h-captcha-response"]',
-                    'textarea[name="g-recaptcha-response"]'
-                ];
-                for (var i = 0; i < sels.length; i++) {
-                    var el = document.querySelector(sels[i]);
-                    if (el && el.value && el.value.length > 20) return el.value.length;
-                }
-                try {
-                    if (window.turnstile && typeof window.turnstile.getResponse === 'function') {
-                        var t = window.turnstile.getResponse();
-                        if (t && t.length > 20) return t.length;
-                    }
-                } catch (e) {}
-                try {
-                    if (window.hcaptcha && typeof window.hcaptcha.getResponse === 'function') {
-                        var h = window.hcaptcha.getResponse();
-                        if (h && h.length > 20) return h.length;
-                    }
-                } catch (e) {}
-                return 0;
-            })();
-        """) or 0
-
-        if token_len > 20:
-            print(f"✅ 已获取人机验证 Token（长度: {token_len}）")
-            return True
-
-        if turnstile_exists(sb):
-            print("🛡️ 检测到可见验证框，尝试点击通过...")
-            return solve_turnstile(sb)
-
-        time.sleep(1)
-
-    print("⚠️ 等待人机验证 Token 超时，将继续尝试提交")
-    return False
 
 def run_script():
     print("🔧 启动浏览器...")
@@ -715,7 +674,7 @@ def run_script():
         except Exception:
             print("⚠️ IP验证超时，跳过")
 
-       # ── 打开登录页（断开驱动 6 秒让无感验证静默通过） ────
+        # ── 打开登录页（断开驱动 6 秒让后台验证初始化） ──────
         print("🔑 打开登录页面...")
         sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
         ensure_connected(sb)
@@ -740,9 +699,7 @@ def run_script():
 
         safe_type(sb, pwd_sel, KERIT_PASSWORD)
         print("✅ 已填入密码")
-
-        # 等待无感人机验证生成 Token（最多 15 秒）
-        inspect_and_wait_captcha(sb, timeout=15)
+        time.sleep(3)
 
         # ── 点击 Sign in ─────────────────────────────────────
         print("🚀 点击 Sign in (#login-btn)...")
@@ -755,26 +712,10 @@ def run_script():
         time.sleep(5)
         sb.save_screenshot("after_signin.png")
 
-        # 若首次触发人机验证失败，等待重新渲染后重试一次
-        first_err = sb.execute_script(
-            "var e = document.getElementById('login-error'); return e ? e.innerText.trim() : '';"
-        ) or ""
-        if "verification" in first_err.lower():
-            print(f"⚠️ 首次人机验证未通过（{first_err}），等待后重试一次...")
-            time.sleep(3)
-            inspect_and_wait_captcha(sb, timeout=12)
-            try:
-                sb.click(btn_sel)
-            except Exception:
-                sb.execute_script("document.querySelector('#login-btn')?.click();")
-            time.sleep(5)
-            sb.save_screenshot("after_signin_retry.png")
-
-        # 检查登录页提示与 2FA 状态
+        # 检查登录状态与 2FA
         status = sb.execute_script("""
             return (function() {
                 var err = document.getElementById('login-error');
-                var ok  = document.getElementById('login-success');
                 var tfa = document.getElementById('login-2fa');
                 var tfaVisible = false;
                 if (tfa) {
@@ -784,40 +725,28 @@ def run_script():
                 return {
                     url: location.href,
                     error: err ? (err.innerText || '').trim() : '',
-                    success: ok ? (ok.innerText || '').trim() : '',
-                    tfa_visible: tfaVisible,
-                    has_login_form: !!document.getElementById('login-form')
+                    tfa_visible: tfaVisible
                 };
             })();
         """) or {}
-
         print(f"📋 登录后状态: {json.dumps(status, ensure_ascii=False)}")
 
-        # 若触发 #login-2fa 二次验证
         if status.get("tfa_visible"):
             print("📨 检测到 #login-2fa 二次验证界面...")
             if not GMAIL_PASSWORD:
                 print("❌ 需要邮箱验证码，但 KERIT_ACCOUNT 未提供第 3 段 Gmail 应用密码")
-                sb.save_screenshot("kerit_need_otp.png")
-                send_tg("❌ 登录触发 2FA，请补充 Gmail 应用密码或查看 after_signin.png", ip_info=ip_info, email=MASKED_EMAIL)
+                send_tg("❌ 登录触发 2FA，请补充 Gmail 应用密码", ip_info=ip_info, email=MASKED_EMAIL)
                 return
-
             try:
                 code = fetch_otp_from_gmail(wait_seconds=60)
             except TimeoutError as e:
                 print(e)
-                sb.save_screenshot("kerit_otp_timeout.png")
                 send_tg("❌ Gmail OTP获取超时", ip_info=ip_info, email=MASKED_EMAIL)
                 return
-
-            tfa_input_sel = '#login-2fa input'
-            safe_type(sb, tfa_input_sel, code)
-            print(f"✅ 已填入 2FA 验证码：{code}")
+            safe_type(sb, '#login-2fa input', code)
             sb.execute_script("document.querySelector('#login-form button[type=\"submit\"]')?.click();")
             time.sleep(5)
-            sb.save_screenshot("after_2fa.png")
 
-        # 等待跳转离开登录页
         logged_in = False
         for _ in range(20):
             still_login = sb.execute_script("return !!document.getElementById('login-email');")
@@ -828,17 +757,13 @@ def run_script():
 
         cur_url = sb.get_current_url()
         if not logged_in:
-            err_msg = sb.execute_script(
-                "var e = document.getElementById('login-error'); return e ? e.innerText.trim() : '';"
-            ) or status.get("error") or "未知原因"
+            err_msg = status.get("error") or "未知原因"
             print(f"❌ 登录未成功，当前 URL：{cur_url}，页面错误提示：{err_msg}")
             sb.save_screenshot("kerit_login_timeout.png")
             send_tg(f"❌ 登录失败：{err_msg}", ip_info=ip_info, email=MASKED_EMAIL)
             return
 
         print(f"✅ 登录成功！当前 URL：{cur_url}")
-        sb.save_screenshot("dashboard.png")
-        dump_dashboard_links(sb)
         do_renew(sb, ip_info, MASKED_EMAIL)
 
 
