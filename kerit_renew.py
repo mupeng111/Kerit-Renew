@@ -27,7 +27,7 @@ def mask_email(email_str: str) -> str:
 
 
 def ensure_connected(sb):
-    """确保 UC 模式下 WebDriver 保持连接状态"""
+    """确保 UC 模式下 WebDriver 处于连接状态"""
     try:
         if hasattr(sb, "is_connected") and not sb.is_connected():
             print("🔌 检测到 WebDriver 已断开，正在重新连接...")
@@ -36,26 +36,25 @@ def ensure_connected(sb):
         print(f"⚠️ 检查/重连 WebDriver 异常: {e}")
 
 
-def fill_tagged_input(sb, tag_name: str, text: str):
-    """先用 SeleniumBase 真实键入，若前端受控组件未同步值再用 JS setter 兜底"""
-    selector = f'[data-kerit-bot="{tag_name}"]'
-    try:
-        sb.click(selector)
-        sb.type(selector, text)
-    except Exception:
-        pass
-    try:
+def safe_type(sb, selector: str, text: str):
+    """优先使用 SeleniumBase 输入，若值未写入再用原生 setter 兜底"""
+    sb.wait_for_element_visible(selector, timeout=20)
+    sb.click(selector)
+    sb.type(selector, text)
+    cur_val = sb.execute_script(
+        "var el = document.querySelector(arguments[0]); return el ? el.value : '';",
+        selector
+    )
+    if cur_val != text:
         sb.execute_script("""
-            var inp = document.querySelector(arguments[0]);
+            var el = document.querySelector(arguments[0]);
             var val = arguments[1];
-            if (!inp || inp.value === val) return;
+            if (!el) return;
             var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-            setter.call(inp, val);
-            inp.dispatchEvent(new Event('input', { bubbles: true }));
-            inp.dispatchEvent(new Event('change', { bubbles: true }));
+            setter.call(el, val);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
         """, selector, text)
-    except Exception as e:
-        print(f"⚠️ 填充 {tag_name} 异常: {e}")
 
 
 # ============================================================
@@ -264,154 +263,11 @@ def fetch_otp_from_gmail(wait_seconds=60) -> str:
 
 
 # ============================================================
-# 纯 JS 标记定位器（不触碰底层 sb.driver）
-# ============================================================
-
-TAG_LOGIN_FORM_JS = """
-(function() {
-    document.querySelectorAll('[data-kerit-bot]').forEach(function(el) {
-        el.removeAttribute('data-kerit-bot');
-    });
-
-    function isVisible(el) {
-        if (!el) return false;
-        var r = el.getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0) return false;
-        var cur = el;
-        while (cur && cur.nodeType === 1) {
-            var s = window.getComputedStyle(cur);
-            if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') === 0) {
-                return false;
-            }
-            cur = cur.parentElement;
-        }
-        return true;
-    }
-
-    var inputs = Array.from(document.querySelectorAll('input')).filter(function(el) {
-        var t = (el.getAttribute('type') || 'text').toLowerCase();
-        if (['hidden', 'checkbox', 'radio', 'submit', 'button', 'file'].indexOf(t) !== -1) return false;
-        if ((el.getAttribute('name') || '').indexOf('turnstile') !== -1) return false;
-        return isVisible(el);
-    });
-
-    var buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
-
-    var emailEl = null;
-    var pwdEl = null;
-    for (var i = 0; i < inputs.length; i++) {
-        var inp = inputs[i];
-        var t = (inp.getAttribute('type') || 'text').toLowerCase();
-        var meta = (
-            (inp.getAttribute('name') || '') + ' ' +
-            (inp.getAttribute('id') || '') + ' ' +
-            (inp.getAttribute('placeholder') || '') + ' ' +
-            (inp.getAttribute('aria-label') || '') + ' ' +
-            (inp.getAttribute('autocomplete') || '')
-        ).toLowerCase();
-
-        if (!pwdEl && (t === 'password' || meta.indexOf('pass') !== -1)) {
-            pwdEl = inp;
-        } else if (!emailEl && (t === 'email' || meta.indexOf('email') !== -1 || meta.indexOf('@') !== -1 || meta.indexOf('user') !== -1)) {
-            emailEl = inp;
-        }
-    }
-
-    if (!emailEl && inputs.length >= 1) emailEl = inputs.find(function(x) { return x !== pwdEl; }) || null;
-    if (!pwdEl && inputs.length >= 2) pwdEl = inputs.find(function(x) { return x !== emailEl; }) || null;
-
-    var signinBtn = buttons.find(function(btn) {
-        var txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
-        return txt === 'sign in' || txt.indexOf('sign in') !== -1 || txt === 'log in' || txt === 'login';
-    }) || buttons.find(function(btn) {
-        return (btn.getAttribute('type') || '').toLowerCase() === 'submit';
-    }) || null;
-
-    if (emailEl) emailEl.setAttribute('data-kerit-bot', 'email');
-    if (pwdEl) pwdEl.setAttribute('data-kerit-bot', 'password');
-    if (signinBtn) signinBtn.setAttribute('data-kerit-bot', 'signin');
-
-    return {
-        has_email: !!emailEl,
-        has_password: !!pwdEl,
-        has_signin: !!signinBtn
-    };
-})()
-"""
-
-
-def tag_login_form(sb) -> dict:
-    try:
-        ensure_connected(sb)
-        return sb.execute_script(TAG_LOGIN_FORM_JS) or {}
-    except Exception as e:
-        print(f"⚠️ 定位登录表单异常：{e}")
-        return {}
-
-
-def tag_otp_form(sb) -> dict:
-    try:
-        return sb.execute_script("""
-            (function() {
-                document.querySelectorAll('[data-kerit-otp]').forEach(function(el) {
-                    el.removeAttribute('data-kerit-otp');
-                });
-                var inputs = Array.from(document.querySelectorAll('input')).filter(function(el) {
-                    var r = el.getBoundingClientRect();
-                    if (r.width <= 0 || r.height <= 0) return false;
-                    var s = window.getComputedStyle(el);
-                    if (s.display === 'none' || s.visibility === 'hidden') return false;
-                    var meta = ((el.className || '') + ' ' + (el.name || '') + ' ' + (el.autocomplete || '') + ' ' + (el.placeholder || '')).toLowerCase();
-                    return meta.indexOf('otp') !== -1 || meta.indexOf('one-time-code') !== -1 || meta.indexOf('code') !== -1;
-                });
-                inputs.forEach(function(el, idx) {
-                    el.setAttribute('data-kerit-otp', 'inp-' + idx);
-                });
-                var btn = Array.from(document.querySelectorAll('button')).find(function(b) {
-                    var r = b.getBoundingClientRect();
-                    if (r.width <= 0 || r.height <= 0) return false;
-                    var t = (b.innerText || '').toLowerCase();
-                    return t.indexOf('verify') !== -1 || t.indexOf('continue') !== -1 || b.type === 'submit';
-                }) || null;
-                if (btn) btn.setAttribute('data-kerit-otp', 'submit');
-                return { count: inputs.length, has_btn: !!btn };
-            })()
-        """) or {"count": 0, "has_btn": False}
-    except Exception:
-        return {"count": 0, "has_btn": False}
-
-
-def dump_page_debug(sb):
-    try:
-        info = sb.execute_script("""
-            (function(){
-                var inputs = Array.from(document.querySelectorAll('input')).map(function(el){
-                    var r = el.getBoundingClientRect();
-                    return {
-                        type: el.type, name: el.name, id: el.id,
-                        placeholder: el.placeholder,
-                        w: Math.round(r.width), h: Math.round(r.height)
-                    };
-                });
-                return {
-                    url: location.href,
-                    title: document.title,
-                    input_count: inputs.length,
-                    inputs: inputs.slice(0, 10)
-                };
-            })()
-        """)
-        print(f"🔎 页面诊断: {json.dumps(info, ensure_ascii=False)}")
-    except Exception as e:
-        print(f"⚠️ 页面诊断获取失败: {e}")
-
-
-# ============================================================
-# Turnstile 工具函数
+# Turnstile / Captcha 工具函数（均带显式 return）
 # ============================================================
 
 TURNSTILE_LOCATOR_JS = """
-(function() {
+return (function() {
     function isTrulyVisible(el) {
         if (!el) return false;
         var rect = el.getBoundingClientRect();
@@ -430,10 +286,11 @@ TURNSTILE_LOCATOR_JS = """
     var iframes = document.querySelectorAll('iframe');
     for (var i = 0; i < iframes.length; i++) {
         var src = iframes[i].src || '';
-        if (src.indexOf('cloudflare') !== -1 || src.indexOf('turnstile') !== -1) {
+        if (src.indexOf('cloudflare') !== -1 || src.indexOf('turnstile') !== -1 || src.indexOf('hcaptcha') !== -1) {
             if (isTrulyVisible(iframes[i])) {
                 var rect = iframes[i].getBoundingClientRect();
                 return {
+                    src: src,
                     click_x: Math.round(rect.x + 30),
                     click_y: Math.round(rect.y + rect.height / 2)
                 };
@@ -441,7 +298,7 @@ TURNSTILE_LOCATOR_JS = """
         }
     }
     return null;
-})()
+})();
 """
 
 
@@ -497,7 +354,7 @@ def get_window_offset(sb):
             win_x = geo_dict.get('X', 0)
             win_y = geo_dict.get('Y', 0)
             info = sb.execute_script(
-                "(function(){ return { outer: window.outerHeight, inner: window.innerHeight }; })()"
+                "return { outer: window.outerHeight, inner: window.innerHeight };"
             )
             toolbar = info['outer'] - info['inner']
             if not (30 <= toolbar <= 200):
@@ -511,15 +368,15 @@ def get_window_offset(sb):
 def get_token_value(sb) -> str:
     try:
         token = sb.execute_script("""
-            (function(){
-                var inputs = document.querySelectorAll('input[name="cf-turnstile-response"]');
+            return (function(){
+                var inputs = document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="h-captcha-response"]');
                 for (var i = 0; i < inputs.length; i++) {
                     if (inputs[i].value && inputs[i].value.length > 20) {
                         return inputs[i].value;
                     }
                 }
                 return '';
-            })()
+            })();
         """)
         return token or ''
     except Exception:
@@ -539,26 +396,26 @@ def solve_turnstile(sb, max_attempts=3) -> bool:
 
         coords = get_turnstile_coords(sb)
         if not coords:
-            print(f"⚠️ 第{attempt}次未找到可见Turnstile框，等待重试...")
+            print(f"⚠️ 第{attempt}次未找到可见验证码框，等待重试...")
             time.sleep(2)
             continue
 
         win_x, win_y, toolbar = get_window_offset(sb)
         abs_x = coords['click_x'] + win_x + (attempt - 1) * 6
         abs_y = coords['click_y'] + win_y + toolbar
-        print(f"🖱️ 第{attempt}/{max_attempts}次点击Turnstile: ({abs_x}, {abs_y})")
+        print(f"🖱️ 第{attempt}/{max_attempts}次点击验证码: ({abs_x}, {abs_y})")
         xdotool_click(abs_x, abs_y)
 
         for _ in range(24):
             time.sleep(0.5)
             if check_token(sb):
-                print("✅ Cloudflare Token通过")
+                print("✅ 验证码 Token 通过")
                 return True
 
         print(f"⚠️ 第{attempt}次点击后未通过，准备重试...")
         time.sleep(2)
 
-    print("❌ Cloudflare Token超时")
+    print("❌ 验证码 Token 超时")
     sb.save_screenshot("turnstile_fail.png")
     return False
 
@@ -566,13 +423,30 @@ def solve_turnstile(sb, max_attempts=3) -> bool:
 def extract_remaining_days(sb) -> int:
     try:
         return sb.execute_script("""
-            (function(){
+            return (function(){
                 var el = document.getElementById('expiry-display');
                 return el ? parseInt(el.innerText || "0") : 0;
-            })()
+            })();
         """) or 0
     except Exception:
         return 0
+
+
+def dump_dashboard_links(sb):
+    """打印当前页面可见按钮与链接，便于适配改版后的后台"""
+    try:
+        items = sb.execute_script("""
+            return Array.from(document.querySelectorAll('a, button')).map(function(el) {
+                var r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return null;
+                var txt = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
+                var href = el.getAttribute('href') || '';
+                return txt ? (href ? txt + ' -> ' + href : txt) : null;
+            }).filter(Boolean).slice(0, 25);
+        """)
+        print(f"🔎 页面按钮/链接: {json.dumps(items, ensure_ascii=False)}")
+    except Exception as e:
+        print(f"⚠️ 获取页面链接失败: {e}")
 
 
 # ============================================================
@@ -583,11 +457,12 @@ def do_renew(sb, ip_info=None, email=None):
     print("🔄 跳转续期页...")
     sb.open(FREE_PANEL_URL)
     time.sleep(4)
+    ensure_connected(sb)
     sb.save_screenshot("free_panel.png")
     print(f"📍 续期页 URL: {sb.get_current_url()}")
 
     server_id = sb.execute_script(
-        "(function(){ return typeof serverData !== 'undefined' ? serverData.id : null; })()"
+        "return typeof serverData !== 'undefined' ? serverData.id : null;"
     )
     if not server_id:
         print("❌ serverData.id缺失（后台页面结构可能已改版）")
@@ -595,20 +470,21 @@ def do_renew(sb, ip_info=None, email=None):
             print(f"📄 页面标题: {sb.get_title()}")
             body_preview = sb.get_text("body")[:300].replace("\n", " | ")
             print(f"📄 页面内容摘要: {body_preview}")
+            dump_dashboard_links(sb)
         except Exception:
             pass
         sb.save_screenshot("no_server_id.png")
-        send_tg("❌ serverData.id缺失，请查看 free_panel.png 截图", ip_info=ip_info, email=email)
+        send_tg("❌ serverData.id缺失，请查看 dashboard.png 和 free_panel.png", ip_info=ip_info, email=email)
         return
 
     print(f"🆔 服务器ID: {server_id}")
 
     initial_count = sb.execute_script("""
-        (function(){
+        return (function(){
             var el = document.getElementById('renewal-count');
             return el ? parseInt(el.innerText || "0") : 0;
-        })()
-    """)
+        })();
+    """) or 0
     initial_remaining = extract_remaining_days(sb)
     need = 7 - initial_count
     print(f"📊 当前进度: {initial_count}/7，剩余天数: {initial_remaining}天，本次需续期: {need}次")
@@ -627,11 +503,11 @@ def do_renew(sb, ip_info=None, email=None):
 
     for attempt in range(need):
         count = sb.execute_script("""
-            (function(){
+            return (function(){
                 var el = document.getElementById('renewal-count');
                 return el ? parseInt(el.innerText || "0") : 0;
-            })()
-        """)
+            })();
+        """) or 0
         print(f"📊 续期进度: {count}/7")
 
         if count >= 7:
@@ -645,15 +521,17 @@ def do_renew(sb, ip_info=None, email=None):
         renew_clicked = False
         for _ in range(10):
             found = sb.execute_script("""
-                var btn = Array.from(document.querySelectorAll('a, button')).find(function(b) {
-                    var r = b.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0 && (b.innerText || '').indexOf('Renew Server') !== -1;
-                });
-                if (btn) {
-                    btn.setAttribute('data-kerit-bot', 'renew');
-                    return true;
-                }
-                return false;
+                return (function() {
+                    var btn = Array.from(document.querySelectorAll('a, button')).find(function(b) {
+                        var r = b.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0 && (b.innerText || '').indexOf('Renew Server') !== -1;
+                    });
+                    if (btn) {
+                        btn.setAttribute('data-kerit-bot', 'renew');
+                        return true;
+                    }
+                    return false;
+                })();
             """)
             if found:
                 try:
@@ -672,21 +550,21 @@ def do_renew(sb, ip_info=None, email=None):
             return
 
         time.sleep(2)
-        print("⏳ 等待Turnstile...")
+        print("⏳ 等待验证码...")
         for _ in range(20):
             if turnstile_exists(sb) or check_token(sb):
-                print("🛡️ 检测到Turnstile")
+                print("🛡️ 检测到验证码")
                 break
             time.sleep(1)
         else:
-            print("❌ Turnstile未出现")
+            print("❌ 验证码未出现")
             sb.save_screenshot(f"no_turnstile_{attempt}.png")
-            send_tg(f"❌ Turnstile未出现，第{attempt + 1}次失败", server_id, ip_info=ip_info, email=email)
+            send_tg(f"❌ 验证码未出现，第{attempt + 1}次失败", server_id, ip_info=ip_info, email=email)
             return
 
         if not solve_turnstile(sb):
             sb.save_screenshot(f"turnstile_fail_{attempt}.png")
-            send_tg(f"❌ Turnstile验证失败，第{attempt + 1}次", server_id, ip_info=ip_info, email=email)
+            send_tg(f"❌ 验证码验证失败，第{attempt + 1}次", server_id, ip_info=ip_info, email=email)
             return
 
         token = get_token_value(sb)
@@ -697,7 +575,7 @@ def do_renew(sb, ip_info=None, email=None):
 
         print("🎯 提交续期...")
         result = sb.execute_script(f"""
-            (async function() {{
+            return (async function() {{
                 const res = await fetch('/api/renew', {{
                     method: 'POST',
                     headers: {{ 'Content-Type': 'application/json' }},
@@ -706,7 +584,7 @@ def do_renew(sb, ip_info=None, email=None):
                 }});
                 const data = await res.json();
                 return JSON.stringify(data);
-            }})()
+            }})();
         """)
         try:
             res_obj = json.loads(result)
@@ -728,11 +606,11 @@ def do_renew(sb, ip_info=None, email=None):
 
     sb.save_screenshot("renew_done.png")
     final_count = sb.execute_script("""
-        (function(){
+        return (function(){
             var el = document.getElementById('renewal-count');
             return el ? parseInt(el.innerText || "0") : 0;
-        })()
-    """)
+        })();
+    """) or 0
     final_remaining = extract_remaining_days(sb)
     print(f"📊 最终进度: {final_count}/7")
     if final_count >= 7:
@@ -768,79 +646,83 @@ def run_script():
         except Exception:
             print("⚠️ IP验证超时，跳过")
 
-        # ── 打开登录页并定位表单 ─────────────────────────────
+        # ── 打开登录页并定位准确表单元素 ─────────────────────
         print("🔑 打开登录页面...")
         sb.open(LOGIN_URL)
         time.sleep(4)
         ensure_connected(sb)
 
-        form = {}
-        for _ in range(15):
-            form = tag_login_form(sb)
-            if form.get("has_email") and form.get("has_password"):
-                break
-            time.sleep(1)
+        email_sel = '#login-email'
+        pwd_sel   = '#login-form input[type="password"]'
+        btn_sel   = '#login-btn'
 
-        if not (form.get("has_email") and form.get("has_password")):
-            print("🛡️ 未直接看到登录表单，检查是否存在前置 Turnstile...")
-            if turnstile_exists(sb):
-                if not solve_turnstile(sb):
-                    sb.save_screenshot("kerit_cf_fail.png")
-                    send_tg("❌ 登录页Turnstile验证失败", ip_info=ip_info, email=MASKED_EMAIL)
-                    return
-                time.sleep(2)
-                form = tag_login_form(sb)
-
-        if not (form.get("has_email") and form.get("has_password")):
-            print("❌ 登录表单加载失败")
-            dump_page_debug(sb)
+        try:
+            sb.wait_for_element_visible(email_sel, timeout=20)
+            sb.wait_for_element_visible(pwd_sel, timeout=20)
+        except Exception as e:
+            print(f"❌ 登录表单加载失败: {e}")
             sb.save_screenshot("kerit_no_login_form.png")
             send_tg("❌ 登录表单加载失败", ip_info=ip_info, email=MASKED_EMAIL)
             return
 
         # ── 填写邮箱与密码 ───────────────────────────────────
-        fill_tagged_input(sb, "email", KERIT_EMAIL)
+        safe_type(sb, email_sel, KERIT_EMAIL)
         print(f"✅ 已填入邮箱：{MASKED_EMAIL}")
 
-        fill_tagged_input(sb, "password", KERIT_PASSWORD)
+        safe_type(sb, pwd_sel, KERIT_PASSWORD)
         print("✅ 已填入密码")
         time.sleep(1)
 
-        # ── 点击 Sign in ─────────────────────────────────────
-        if not form.get("has_signin"):
-            print("❌ Sign in 按钮缺失")
-            dump_page_debug(sb)
-            sb.save_screenshot("kerit_no_signin_btn.png")
-            send_tg("❌ Sign in 按钮缺失", ip_info=ip_info, email=MASKED_EMAIL)
-            return
+        # 若 #hcap-login 内渲染了可见验证码，则先通过
+        if turnstile_exists(sb):
+            print("🛡️ 登录表单内检测到可见验证码，尝试通过...")
+            if not solve_turnstile(sb):
+                sb.save_screenshot("kerit_cf_fail.png")
+                send_tg("❌ 登录页验证码验证失败", ip_info=ip_info, email=MASKED_EMAIL)
+                return
+            time.sleep(1)
 
-        print("🚀 点击 Sign in...")
+        # ── 点击 Sign in ─────────────────────────────────────
+        print("🚀 点击 Sign in (#login-btn)...")
         try:
-            sb.click('[data-kerit-bot="signin"]')
+            sb.click(btn_sel)
         except Exception:
-            sb.execute_script("document.querySelector('[data-kerit-bot=\"signin\"]')?.click();")
+            sb.execute_script("document.querySelector('#login-btn')?.click();")
 
         print("⏳ 等待登录响应...")
         time.sleep(5)
         sb.save_screenshot("after_signin.png")
 
-        # 若提交后弹出可见 Turnstile
-        if turnstile_exists(sb):
-            print("🛡️ 提交后检测到可见 Turnstile，尝试通过...")
-            if not solve_turnstile(sb):
-                sb.save_screenshot("kerit_cf_after_signin_fail.png")
-                send_tg("❌ 提交后Turnstile验证失败", ip_info=ip_info, email=MASKED_EMAIL)
-                return
-            time.sleep(2)
+        # 检查登录页提示与 2FA 状态
+        status = sb.execute_script("""
+            return (function() {
+                var err = document.getElementById('login-error');
+                var ok  = document.getElementById('login-success');
+                var tfa = document.getElementById('login-2fa');
+                var tfaVisible = false;
+                if (tfa) {
+                    var s = window.getComputedStyle(tfa);
+                    tfaVisible = s.display !== 'none' && s.visibility !== 'hidden';
+                }
+                return {
+                    url: location.href,
+                    error: err ? (err.innerText || '').trim() : '',
+                    success: ok ? (ok.innerText || '').trim() : '',
+                    tfa_visible: tfaVisible,
+                    has_login_form: !!document.getElementById('login-form')
+                };
+            })();
+        """) or {}
 
-        # 若提交后要求输入邮箱 OTP 验证码
-        otp_info = tag_otp_form(sb)
-        if otp_info.get("count", 0) > 0:
-            print("📨 检测到二次验证码界面...")
+        print(f"📋 登录后状态: {json.dumps(status, ensure_ascii=False)}")
+
+        # 若触发 #login-2fa 二次验证
+        if status.get("tfa_visible"):
+            print("📨 检测到 #login-2fa 二次验证界面...")
             if not GMAIL_PASSWORD:
                 print("❌ 需要邮箱验证码，但 KERIT_ACCOUNT 未提供第 3 段 Gmail 应用密码")
                 sb.save_screenshot("kerit_need_otp.png")
-                send_tg("❌ 需要邮箱验证码，请补充 Gmail 应用密码", ip_info=ip_info, email=MASKED_EMAIL)
+                send_tg("❌ 登录触发 2FA，请补充 Gmail 应用密码或查看 after_signin.png", ip_info=ip_info, email=MASKED_EMAIL)
                 return
 
             try:
@@ -851,44 +733,35 @@ def run_script():
                 send_tg("❌ Gmail OTP获取超时", ip_info=ip_info, email=MASKED_EMAIL)
                 return
 
-            cnt = otp_info["count"]
-            if cnt >= 4:
-                for i, char in enumerate(code[:cnt]):
-                    sb.type(f'[data-kerit-otp="inp-{i}"]', char)
-                    time.sleep(0.1)
-            else:
-                sb.type('[data-kerit-otp="inp-0"]', code)
-
-            if otp_info.get("has_btn"):
-                try:
-                    sb.click('[data-kerit-otp="submit"]')
-                except Exception:
-                    sb.execute_script("document.querySelector('[data-kerit-otp=\"submit\"]')?.click();")
+            tfa_input_sel = '#login-2fa input'
+            safe_type(sb, tfa_input_sel, code)
+            print(f"✅ 已填入 2FA 验证码：{code}")
+            sb.execute_script("document.querySelector('#login-form button[type=\"submit\"]')?.click();")
             time.sleep(5)
+            sb.save_screenshot("after_2fa.png")
 
-        # 确认是否已离开登录表单
+        # 等待跳转离开登录页
         logged_in = False
         for _ in range(20):
-            check = tag_login_form(sb)
-            if not check.get("has_password"):
+            still_login = sb.execute_script("return !!document.getElementById('login-email');")
+            if not still_login:
                 logged_in = True
                 break
             time.sleep(0.5)
 
         cur_url = sb.get_current_url()
         if not logged_in:
-            print(f"❌ 登录未成功，当前 URL：{cur_url}")
-            try:
-                err_text = sb.get_text("body")[:300].replace("\n", " | ")
-                print(f"📄 页面提示摘要：{err_text}")
-            except Exception:
-                pass
+            err_msg = sb.execute_script(
+                "var e = document.getElementById('login-error'); return e ? e.innerText.trim() : '';"
+            ) or status.get("error") or "未知原因"
+            print(f"❌ 登录未成功，当前 URL：{cur_url}，页面错误提示：{err_msg}")
             sb.save_screenshot("kerit_login_timeout.png")
-            send_tg("❌ 登录失败，请查看 after_signin.png", ip_info=ip_info, email=MASKED_EMAIL)
+            send_tg(f"❌ 登录失败：{err_msg}", ip_info=ip_info, email=MASKED_EMAIL)
             return
 
         print(f"✅ 登录成功！当前 URL：{cur_url}")
         sb.save_screenshot("dashboard.png")
+        dump_dashboard_links(sb)
         do_renew(sb, ip_info, MASKED_EMAIL)
 
 
