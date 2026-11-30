@@ -32,11 +32,11 @@ def mask_email(email_str: str) -> str:
 # 配置（从环境变量读取）
 # ============================================================
 
-_account = os.environ["KERIT_ACCOUNT"].split(",", 1)
-KERIT_EMAIL    = _account[0].strip()
-GMAIL_PASSWORD = _account[1].replace(" ", "").strip()
+_parts = [p.strip() for p in os.environ["KERIT_ACCOUNT"].split(",")]
+KERIT_EMAIL    = _parts[0]
+KERIT_PASSWORD = _parts[1] if len(_parts) >= 2 else ""
+GMAIL_PASSWORD = _parts[2].replace(" ", "") if len(_parts) >= 3 else ""
 
-# GOST 本地代理配置（由 GitHub Actions 工作流启动）
 GOST_PROXY = (os.getenv("PROXY_NODE") or os.getenv("GOST_PROXY") or "").strip()
 GOST_HOST  = "127.0.0.1"
 GOST_PORT  = int(os.getenv("GOST_PORT", "8080"))
@@ -309,8 +309,34 @@ def xdotool_click(x, y):
         print(f"⚠️ xdotool点击失败：{e}")
         return False
 
+def turnstile_exists(sb) -> bool:
+    """仅当页面存在真正可见的 Cloudflare Turnstile iframe 时返回 True"""
+    try:
+        return bool(sb.execute_script("""
+            (function(){
+                var iframes = document.querySelectorAll('iframe');
+                for (var i = 0; i < iframes.length; i++) {
+                    var src = iframes[i].src || '';
+                    if (src.includes('cloudflare') || src.includes('turnstile')) {
+                        var style = window.getComputedStyle(iframes[i]);
+                        var rect = iframes[i].getBoundingClientRect();
+                        if (style.display !== 'none' &&
+                            style.visibility !== 'hidden' &&
+                            parseFloat(style.opacity || '1') > 0 &&
+                            rect.width > 50 && rect.height > 30) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            })()
+        """))
+    except Exception:
+        return False
+
 
 def get_turnstile_coords(sb):
+    """仅从可见的 Turnstile iframe 计算坐标，不再回退点击父容器"""
     try:
         return sb.execute_script("""
             (function(){
@@ -318,28 +344,16 @@ def get_turnstile_coords(sb):
                 for (var i = 0; i < iframes.length; i++) {
                     var src = iframes[i].src || '';
                     if (src.includes('cloudflare') || src.includes('turnstile')) {
+                        var style = window.getComputedStyle(iframes[i]);
                         var rect = iframes[i].getBoundingClientRect();
-                        if (rect.width > 0 && rect.height > 0) {
+                        if (style.display !== 'none' &&
+                            style.visibility !== 'hidden' &&
+                            rect.width > 50 && rect.height > 30) {
                             return {
                                 click_x: Math.round(rect.x + 30),
                                 click_y: Math.round(rect.y + rect.height / 2)
                             };
                         }
-                    }
-                }
-                var input = document.querySelector('input[name="cf-turnstile-response"]');
-                if (input) {
-                    var container = input.parentElement;
-                    for (var j = 0; j < 5; j++) {
-                        if (!container) break;
-                        var rect = container.getBoundingClientRect();
-                        if (rect.width > 100 && rect.height > 30) {
-                            return {
-                                click_x: Math.round(rect.x + 30),
-                                click_y: Math.round(rect.y + rect.height / 2)
-                            };
-                        }
-                        container = container.parentElement;
                     }
                 }
                 return null;
@@ -347,7 +361,6 @@ def get_turnstile_coords(sb):
         """)
     except Exception:
         return None
-
 
 def get_window_offset(sb):
     try:
@@ -660,10 +673,8 @@ def do_renew(sb, ip_info=None, email=None):
 def run_script():
     print("🔧 启动浏览器...")
 
-    # 检测工作流启动的 GOST 本地代理
     req_proxy, sb_proxy = get_gost_proxy(max_retries=5)
 
-    # 检查 IP 信息
     print(f"🔍 正在检查 IP 信息（使用代理: {bool(req_proxy)}）...")
     ip_info = check_ip(req_proxy)
     print(f"🌐 IP 信息：{ip_info}")
@@ -681,136 +692,155 @@ def run_script():
         except Exception:
             print("⚠️ IP验证超时，跳过")
 
-        # ── 登录 ─────────────────────────────────────────────
+        # ── 打开登录页 ───────────────────────────────────────
         print("🔑 打开登录页面...")
         sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
         time.sleep(3)
 
-        print("🛡️ 检查Cloudflare...")
-        for _ in range(20):
-            time.sleep(0.5)
-            if turnstile_exists(sb):
-                print("🛡️ 检测到Turnstile...")
-                if not solve_turnstile(sb):
-                    sb.save_screenshot("kerit_cf_fail.png")
-                    send_tg("❌ 登录页Turnstile验证失败", ip_info=ip_info, email=MASKED_EMAIL)
-                    return
-                time.sleep(2)
-                break
+        # 仅当出现可见 Turnstile 时才处理
+        print("🛡️ 检查可见 Cloudflare Turnstile...")
+        if turnstile_exists(sb):
+            print("🛡️ 检测到可见 Turnstile，尝试通过...")
+            if not solve_turnstile(sb):
+                sb.save_screenshot("kerit_cf_fail.png")
+                send_tg("❌ 登录页Turnstile验证失败", ip_info=ip_info, email=MASKED_EMAIL)
+                return
+            time.sleep(2)
         else:
-            print("✅ 无Turnstile，继续")
+            print("✅ 无可见 Turnstile，继续登录")
 
-        print("📭 等待邮箱框...")
+        # ── 填写邮箱与密码 ───────────────────────────────────
+        email_sel = 'input[type="email"], input[name="email"], #email-input, input[placeholder*="@"]'
+        pwd_sel   = 'input[type="password"], input[name="password"], #password-input'
+
+        print("📭 等待登录表单...")
         try:
-            sb.wait_for_element_visible('#email-input', timeout=20)
+            sb.wait_for_element_visible(email_sel, timeout=20)
+            sb.wait_for_element_visible(pwd_sel, timeout=20)
         except Exception:
-            print("❌ 邮箱框加载失败")
-            sb.save_screenshot("kerit_no_email_input.png")
-            send_tg("❌ 邮箱框加载失败", ip_info=ip_info, email=MASKED_EMAIL)
+            print("❌ 登录表单加载失败")
+            sb.save_screenshot("kerit_no_login_form.png")
+            send_tg("❌ 登录表单加载失败", ip_info=ip_info, email=MASKED_EMAIL)
             return
 
-        sb.type('#email-input', KERIT_EMAIL)
-        print(f"✅ 邮箱：{MASKED_EMAIL}")
+        sb.type(email_sel, KERIT_EMAIL)
+        print(f"✅ 已填入邮箱：{MASKED_EMAIL}")
 
-        print("🖱️ 点击继续...")
-        clicked = False
+        if not KERIT_PASSWORD:
+            print("❌ KERIT_ACCOUNT 未提供登录密码（格式应为: 邮箱,Kerit密码[,Gmail应用密码]）")
+            send_tg("❌ 未配置 Kerit 登录密码", ip_info=ip_info, email=MASKED_EMAIL)
+            return
+
+        sb.type(pwd_sel, KERIT_PASSWORD)
+        print("✅ 已填入密码")
+
+        # ── 点击 Sign in ─────────────────────────────────────
+        print("🚀 点击 Sign in...")
+        login_clicked = False
         for sel in [
-            '//button[contains(., "Continue with Email")]',
-            '//span[contains(., "Continue with Email")]',
+            '//button[normalize-space(.)="Sign in"]',
+            '//button[contains(., "Sign in")]',
             'button[type="submit"]',
         ]:
             try:
                 if sb.is_element_visible(sel):
                     sb.click(sel)
-                    clicked = True
+                    login_clicked = True
                     break
             except Exception:
                 continue
 
-        if not clicked:
-            print("❌ 继续按钮缺失")
-            sb.save_screenshot("kerit_no_continue_btn.png")
-            send_tg("❌ 继续按钮缺失", ip_info=ip_info, email=MASKED_EMAIL)
+        if not login_clicked:
+            print("❌ Sign in 按钮缺失")
+            sb.save_screenshot("kerit_no_signin_btn.png")
+            send_tg("❌ Sign in 按钮缺失", ip_info=ip_info, email=MASKED_EMAIL)
             return
 
-        print("📨 等待OTP框...")
-        try:
-            sb.wait_for_element_visible('.otp-input', timeout=30)
-        except Exception:
-            print("❌ OTP框加载失败")
-            sb.save_screenshot("kerit_no_otp.png")
-            send_tg("❌ OTP框加载失败", ip_info=ip_info, email=MASKED_EMAIL)
-            return
+        # ── 等待登录结果（兼容直登或二次 OTP 验证） ──────────
+        print("⏳ 等待登录响应...")
+        time.sleep(4)
+        sb.save_screenshot("after_signin.png")
 
-        try:
-            code = fetch_otp_from_gmail(wait_seconds=60)
-        except TimeoutError as e:
-            print(e)
-            sb.save_screenshot("kerit_otp_timeout.png")
-            send_tg("❌ Gmail OTP获取超时", ip_info=ip_info, email=MASKED_EMAIL)
-            return
+        # 如果点击 Sign in 后才弹出可见 Turnstile
+        if turnstile_exists(sb):
+            print("🛡️ 提交后检测到可见 Turnstile...")
+            if not solve_turnstile(sb):
+                sb.save_screenshot("kerit_cf_after_signin_fail.png")
+                send_tg("❌ 提交后Turnstile验证失败", ip_info=ip_info, email=MASKED_EMAIL)
+                return
+            time.sleep(2)
 
-        otp_inputs = sb.find_elements('.otp-input')
-        if len(otp_inputs) < 4:
-            print(f"❌ OTP框不足: {len(otp_inputs)}")
-            send_tg(f"❌ OTP框数量不足（{len(otp_inputs)}）", ip_info=ip_info, email=MASKED_EMAIL)
-            return
-
-        print(f"⌨️ 填入OTP: {code}")
-        for i, char in enumerate(code):
-            js = f"""
-                (function() {{
-                    var inputs = document.querySelectorAll('.otp-input');
-                    var inp = inputs[{i}];
-                    if (!inp) return;
-                    var nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-                        window.HTMLInputElement.prototype, 'value').set;
-                    nativeInputValueSetter.call(inp, '{char}');
-                    inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                    inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                }})();
-            """
-            sb.execute_script(js)
-            time.sleep(0.1)
-
-        print("✅ OTP已填入")
-        time.sleep(0.5)
-
-        print("🚀 点击验证...")
-        verify_clicked = False
-        for sel in [
-            '//button[contains(., "Verify Code")]',
-            '//span[contains(., "Verify Code")]',
-            'button[type="submit"]',
-        ]:
+        # 检查是否需要邮箱 OTP 二次验证
+        otp_visible = False
+        for otp_sel in ['.otp-input', 'input[autocomplete="one-time-code"]', 'input[name*="otp"]', 'input[name*="code"]']:
             try:
-                if sb.is_element_visible(sel):
-                    sb.click(sel)
-                    verify_clicked = True
+                if sb.is_element_visible(otp_sel):
+                    otp_visible = True
                     break
             except Exception:
                 continue
 
-        if not verify_clicked:
-            print("❌ 验证按钮缺失")
-            sb.save_screenshot("kerit_no_verify_btn.png")
-            send_tg("❌ 验证按钮缺失", ip_info=ip_info, email=MASKED_EMAIL)
-            return
+        if otp_visible:
+            print("📨 检测到二次验证码界面...")
+            if not GMAIL_PASSWORD:
+                print("❌ 需要邮箱验证码，但 KERIT_ACCOUNT 未提供第 3 段 Gmail 应用密码")
+                sb.save_screenshot("kerit_need_otp.png")
+                send_tg("❌ 需要邮箱验证码，请补充 Gmail 应用密码", ip_info=ip_info, email=MASKED_EMAIL)
+                return
 
-        print("⏳ 等待登录跳转...")
-        for _ in range(80):
             try:
-                url = sb.get_current_url()
-                if "/session" in url:
-                    print("✅ 登录成功！")
+                code = fetch_otp_from_gmail(wait_seconds=60)
+            except TimeoutError as e:
+                print(e)
+                sb.save_screenshot("kerit_otp_timeout.png")
+                send_tg("❌ Gmail OTP获取超时", ip_info=ip_info, email=MASKED_EMAIL)
+                return
+
+            otp_inputs = sb.find_elements('.otp-input')
+            if len(otp_inputs) >= 4:
+                for i, char in enumerate(code[:len(otp_inputs)]):
+                    sb.execute_script(f"""
+                        (function() {{
+                            var inputs = document.querySelectorAll('.otp-input');
+                            var inp = inputs[{i}];
+                            if (!inp) return;
+                            var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                            setter.call(inp, '{char}');
+                            inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                        }})();
+                    """)
+                    time.sleep(0.1)
+            else:
+                sb.type('input[autocomplete="one-time-code"], input[name*="otp"], input[name*="code"]', code)
+
+            for sel in ['//button[contains(., "Verify")]', '//button[contains(., "Continue")]', 'button[type="submit"]']:
+                try:
+                    if sb.is_element_visible(sel):
+                        sb.click(sel)
+                        break
+                except Exception:
+                    continue
+            time.sleep(4)
+
+        # 确认是否已离开登录表单
+        logged_in = False
+        for _ in range(30):
+            try:
+                cur_url = sb.get_current_url()
+                still_has_pwd = sb.is_element_visible(pwd_sel)
+                if not still_has_pwd:
+                    print(f"✅ 登录成功！当前页面：{cur_url}")
+                    logged_in = True
                     break
             except Exception:
                 pass
             time.sleep(0.5)
-        else:
-            print("❌ 登录等待超时")
+
+        if not logged_in:
+            print(f"❌ 登录未成功，当前 URL：{sb.get_current_url()}")
             sb.save_screenshot("kerit_login_timeout.png")
-            send_tg("❌ 登录等待超时", ip_info=ip_info, email=MASKED_EMAIL)
+            send_tg("❌ 登录失败（请检查密码或查看截图）", ip_info=ip_info, email=MASKED_EMAIL)
             return
 
         do_renew(sb, ip_info, MASKED_EMAIL)
