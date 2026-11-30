@@ -19,22 +19,236 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: 🛡️ 启动 GOST 代理转发
+      - name: 🛡️ 启动 sing-box 代理
         env:
-          GOST_PROXY: ${{ secrets.GOST_PROXY }}
+          PROXY_NODE: ${{ secrets.PROXY_NODE }}
         run: |
-          if [ -z "$GOST_PROXY" ]; then
-            echo "⚠️ 未配置 GOST_PROXY，跳过启动代理"
+          if [ -z "$PROXY_NODE" ]; then
+            echo "⚠️ 未配置 PROXY_NODE，跳过启动代理"
             exit 0
           fi
-          VERSION=$(curl -s https://api.github.com/repos/ginuerzh/gost/releases/latest | grep '"tag_name"' | cut -d'"' -f4 | tr -d 'v')
-          echo "📦 GOST 版本: $VERSION"
-          wget -q "https://github.com/ginuerzh/gost/releases/download/v${VERSION}/gost_${VERSION}_linux_amd64.tar.gz"
-          tar -xzf "gost_${VERSION}_linux_amd64.tar.gz"
-          chmod +x gost
-          nohup ./gost -L http://127.0.0.1:8080 -F "$GOST_PROXY" > gost.log 2>&1 &
+
+          # 1. 下载最新稳定版 sing-box
+          VERSION=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep '"tag_name"' | cut -d'"' -f4 | tr -d 'v')
+          echo "📦 sing-box 版本: $VERSION"
+          wget -q "https://github.com/SagerNet/sing-box/releases/download/v${VERSION}/sing-box-${VERSION}-linux-amd64.tar.gz"
+          tar -xzf "sing-box-${VERSION}-linux-amd64.tar.gz"
+          mv "sing-box-${VERSION}-linux-amd64/sing-box" ./sing-box
+          chmod +x ./sing-box
+
+          # 2. 将分享链接或 JSON 转为 sing-box 配置
+          python3 - << 'EOF'
+          import os, json, base64
+          from urllib.parse import urlparse, parse_qs, unquote
+
+          raw = os.environ["PROXY_NODE"].strip()
+
+          def b64dec(s: str) -> str:
+              s = s.strip().replace("-", "+").replace("_", "/")
+              s += "=" * ((4 - len(s) % 4) % 4)
+              return base64.b64decode(s).decode("utf-8", errors="ignore")
+
+          def build_transport(net, qs, host="", path="/"):
+              if net == "ws":
+                  tr = {"type": "ws", "path": path or "/"}
+                  if host:
+                      tr["headers"] = {"Host": host}
+                  return tr
+              if net == "grpc":
+                  sn = unquote(qs.get("serviceName", [path])[0]) if qs else path
+                  return {"type": "grpc", "service_name": sn}
+              if net == "httpupgrade":
+                  tr = {"type": "httpupgrade", "path": path or "/"}
+                  if host:
+                      tr["host"] = host
+                  return tr
+              return None
+
+          def wrap_config(outbound):
+              outbound["tag"] = "proxy"
+              return {
+                  "dns": {
+                      "servers": [
+                          {"type": "udp", "tag": "dns-local", "server": "8.8.8.8"}
+                      ]
+                  },
+                  "inbounds": [
+                      {
+                          "type": "mixed",
+                          "tag": "mixed-in",
+                          "listen": "127.0.0.1",
+                          "listen_port": 8080
+                      }
+                  ],
+                  "outbounds": [
+                      outbound,
+                      {"type": "direct", "tag": "direct"}
+                  ],
+                  "route": {
+                      "final": "proxy",
+                      "default_domain_resolver": "dns-local"
+                  }
+              }
+
+          if raw.startswith("{"):
+              obj = json.loads(raw)
+              cfg = obj if "inbounds" in obj else wrap_config(obj)
+          elif raw.startswith("vless://"):
+              u = urlparse(raw)
+              qs = parse_qs(u.query)
+              ob = {
+                  "type": "vless",
+                  "server": u.hostname,
+                  "server_port": u.port or 443,
+                  "uuid": unquote(u.username or "")
+              }
+              flow = qs.get("flow", [""])[0]
+              if flow:
+                  ob["flow"] = flow
+              sec = qs.get("security", ["none"])[0]
+              if sec in ("tls", "reality"):
+                  tls = {
+                      "enabled": True,
+                      "server_name": qs.get("sni", [u.hostname])[0],
+                      "insecure": qs.get("allowInsecure", qs.get("insecure", ["0"]))[0] in ("1", "true")
+                  }
+                  fp = qs.get("fp", ["chrome" if sec == "reality" else ""])[0]
+                  if fp:
+                      tls["utls"] = {"enabled": True, "fingerprint": fp}
+                  if sec == "reality":
+                      tls["reality"] = {
+                          "enabled": True,
+                          "public_key": qs.get("pbk", [""])[0],
+                          "short_id": qs.get("sid", [""])[0]
+                      }
+                  if qs.get("alpn"):
+                      tls["alpn"] = [x for x in qs["alpn"][0].split(",") if x]
+                  ob["tls"] = tls
+              tr = build_transport(
+                  qs.get("type", ["tcp"])[0],
+                  qs,
+                  qs.get("host", [""])[0],
+                  unquote(qs.get("path", ["/"])[0])
+              )
+              if tr:
+                  ob["transport"] = tr
+              cfg = wrap_config(ob)
+          elif raw.startswith("vmess://"):
+              v = json.loads(b64dec(raw[8:]))
+              ob = {
+                  "type": "vmess",
+                  "server": v["add"],
+                  "server_port": int(v["port"]),
+                  "uuid": v["id"],
+                  "alter_id": int(v.get("aid") or 0),
+                  "security": v.get("scy") or "auto"
+              }
+              if v.get("tls") == "tls":
+                  ob["tls"] = {
+                      "enabled": True,
+                      "server_name": v.get("sni") or v.get("host") or v["add"],
+                      "insecure": str(v.get("skip-cert-verify", "")).lower() in ("1", "true")
+                  }
+              tr = build_transport(v.get("net", "tcp"), None, v.get("host", ""), v.get("path", "/"))
+              if tr:
+                  ob["transport"] = tr
+              cfg = wrap_config(ob)
+          elif raw.startswith("trojan://"):
+              u = urlparse(raw)
+              qs = parse_qs(u.query)
+              ob = {
+                  "type": "trojan",
+                  "server": u.hostname,
+                  "server_port": u.port or 443,
+                  "password": unquote(u.username or ""),
+                  "tls": {
+                      "enabled": True,
+                      "server_name": qs.get("sni", [u.hostname])[0],
+                      "insecure": qs.get("allowInsecure", qs.get("insecure", ["0"]))[0] in ("1", "true")
+                  }
+              }
+              tr = build_transport(
+                  qs.get("type", ["tcp"])[0],
+                  qs,
+                  qs.get("host", [""])[0],
+                  unquote(qs.get("path", ["/"])[0])
+              )
+              if tr:
+                  ob["transport"] = tr
+              cfg = wrap_config(ob)
+          elif raw.startswith("ss://"):
+              body = raw[5:].split("#", 1)[0].split("?", 1)[0]
+              if "@" in body:
+                  userinfo, hostport = body.rsplit("@", 1)
+                  decoded = unquote(userinfo) if ":" in userinfo else b64dec(userinfo)
+                  method, password = decoded.split(":", 1)
+              else:
+                  decoded = b64dec(body)
+                  userinfo, hostport = decoded.rsplit("@", 1)
+                  method, password = userinfo.split(":", 1)
+              u = urlparse("ss://" + hostport)
+              ob = {
+                  "type": "shadowsocks",
+                  "server": u.hostname,
+                  "server_port": u.port,
+                  "method": method,
+                  "password": password
+              }
+              cfg = wrap_config(ob)
+          elif raw.startswith(("hy2://", "hysteria2://")):
+              u = urlparse(raw.replace("hy2://", "hysteria2://", 1))
+              qs = parse_qs(u.query)
+              pwd = unquote(u.username or "")
+              if u.password:
+                  pwd = f"{pwd}:{unquote(u.password)}"
+              ob = {
+                  "type": "hysteria2",
+                  "server": u.hostname,
+                  "server_port": u.port or 443,
+                  "password": pwd,
+                  "tls": {
+                      "enabled": True,
+                      "server_name": qs.get("sni", [u.hostname])[0],
+                      "insecure": qs.get("insecure", qs.get("allowInsecure", ["0"]))[0] in ("1", "true")
+                  }
+              }
+              if qs.get("obfs", [""])[0] == "salamander":
+                  ob["obfs"] = {
+                      "type": "salamander",
+                      "password": unquote(qs.get("obfs-password", [""])[0])
+                  }
+              cfg = wrap_config(ob)
+          elif raw.startswith("tuic://"):
+              u = urlparse(raw)
+              qs = parse_qs(u.query)
+              ob = {
+                  "type": "tuic",
+                  "server": u.hostname,
+                  "server_port": u.port or 443,
+                  "uuid": unquote(u.username or ""),
+                  "password": unquote(u.password or ""),
+                  "congestion_control": qs.get("congestion_control", ["bbr"])[0],
+                  "tls": {
+                      "enabled": True,
+                      "server_name": qs.get("sni", [u.hostname])[0],
+                      "insecure": qs.get("allow_insecure", qs.get("insecure", ["0"]))[0] in ("1", "true"),
+                      "alpn": [x for x in qs.get("alpn", ["h3"])[0].split(",") if x]
+                  }
+              }
+              cfg = wrap_config(ob)
+          else:
+              raise ValueError("不支持的 PROXY_NODE 格式，请填入主流协议分享链接或 sing-box JSON")
+
+          with open("singbox.json", "w", encoding="utf-8") as f:
+              json.dump(cfg, f, indent=2)
+          print("✅ 已生成 singbox.json")
+          EOF
+
+          # 3. 校验配置并后台启动
+          ./sing-box check -c singbox.json
+          nohup ./sing-box run -c singbox.json > singbox.log 2>&1 &
           sleep 3
-          echo "✅ GOST 已启动，测试连通性..."
+          echo "✅ sing-box 已启动，测试连通性..."
           curl -s --max-time 15 -x http://127.0.0.1:8080 https://api.ipify.org | sed -E 's/([0-9]+\.[0-9]+\.)[0-9]+\.[0-9]+/\1**.**/g' && echo
 
       - name: 🛠️ 安装系统依赖
@@ -56,7 +270,7 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
           KERIT_ACCOUNT: ${{ secrets.KERIT_ACCOUNT }}
-          GOST_PROXY: ${{ secrets.GOST_PROXY }}
+          PROXY_NODE: ${{ secrets.PROXY_NODE }}
           TG_BOT: ${{ secrets.TG_BOT }}
         run: |
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python kerit_renew.py
